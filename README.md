@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/assets/shiel-banner.svg" alt="Shiel: a private, self-hosted AI workspace. Chat, images and code, on hardware you own." width="100%">
+  <img src="docs/assets/shiel-banner.svg" alt="Shiel: private AI for your people, on hardware you own." width="100%">
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1D4AF2?style=flat-square&labelColor=0A0A0B"></a>
   <a href="https://github.com/shiel-app/shiel-app/releases"><img alt="Release" src="https://img.shields.io/github/v/release/shiel-app/shiel-app?include_prereleases&style=flat-square&labelColor=0A0A0B&color=1D4AF2"></a>
-  <img alt="Runs on macOS, Windows and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-1D4AF2?style=flat-square&labelColor=0A0A0B">
+  <img alt="Runs on macOS and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%C2%B7%20Linux-1D4AF2?style=flat-square&labelColor=0A0A0B">
   <img alt="GPU: Apple Silicon, NVIDIA, AMD or none" src="https://img.shields.io/badge/GPU-Apple%20%C2%B7%20NVIDIA%20%C2%B7%20AMD%20%C2%B7%20none-1D4AF2?style=flat-square&labelColor=0A0A0B">
 </p>
 
@@ -16,10 +16,8 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-**Shiel is your own AI workspace: chat, images and a coding agent in one app, running on a computer you
-already have.** It picks an open model that fits your machine, runs it on the fastest engine for your GPU,
-and serves it to your phone, laptop and the few people you share it with. Your conversations never leave
-your hardware.
+**Private AI for your people.** One computer runs it, and your family, team or friends use it from their
+phones, each with their own account. The conversations stay on hardware you own.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-chat-dark.png">
@@ -31,7 +29,7 @@ your hardware.
 | | |
 |---|---|
 | **Private by default** | The model, your chats and your files stay on your machine. Only the web searches and connectors you use go out. |
-| **Any hardware, any engine** | Apple Silicon, NVIDIA, AMD or just a CPU, on macOS, Linux or Windows. Setup benchmarks the engines and keeps the fastest. |
+| **Any hardware, any engine** | Apple Silicon, NVIDIA, AMD or just a CPU, on macOS or Linux, with Windows coming in 0.1.x. Setup benchmarks the engines and keeps the fastest. |
 | **Open models, your choice** | Qwen, Gemma or any GGUF you already have, plus Ollama or LM Studio. Several models load and swap as needed. |
 | **One click to set up** | The desktop app or a one-line installer downloads everything it needs, with no CUDA or ROCm toolkit to install and no `sudo`. |
 | **Built for your phone** | Install it to the Home Screen. Replies keep running when the phone sleeps, and push notifications say when they're done. |
@@ -54,12 +52,13 @@ with a key per account.
 ## Supported platforms
 
 **Supported** means we test it and fix what breaks. **Experimental** means it usually works, but expect rough edges.
+Version 0.1.0 ships for Mac and Linux; Windows 11 (x64) is coming in 0.1.x.
 
 | | Supported | Experimental |
 |---|---|---|
-| **Computer** | macOS on Apple Silicon, Windows 11 (x64), Ubuntu and Debian | Intel Macs, other Linux distributions, Linux arm64 |
+| **Computer** | macOS on Apple Silicon, Ubuntu and Debian | Intel Macs, other Linux distributions, Linux arm64 |
 | **Chat engine** | llama.cpp (Metal, CUDA, Vulkan, CPU) | Strata, Basalt, Radiance, ROCm builds, MLX |
-| **Images** | Draw Things on Mac, ComfyUI on Linux | ComfyUI on Mac and Windows |
+| **Images** | Draw Things on Mac, ComfyUI on Linux | ComfyUI on Mac |
 | **Code agents** | Shiel Code, Claude Code | Qwen Code, OpenCode, other ACP agents |
 
 Setup marks experimental choices. See [docs/compatibility.md](docs/compatibility.md) for the full matrix.
@@ -88,18 +87,13 @@ Find feature guides at [docs.shiel.app](https://docs.shiel.app).
 > [report issues](https://github.com/shiel-app/shiel-app/issues).
 
 **Shiel Desktop** (no terminal). Download it from [Releases](https://github.com/shiel-app/shiel-app/releases):
-the `.dmg` for macOS, `-setup.exe` for Windows or `.deb` for Debian and Ubuntu. Open it and click **Set up this
-computer**. The beta isn't code-signed yet: on macOS allow it under **System Settings → Privacy & Security →
-Open Anyway**; on Windows choose **More info → Run anyway**.
+the `.dmg` for macOS or `.deb` for Debian and Ubuntu. Open it and click **Set up this computer**. The beta isn't
+code-signed yet: on macOS allow it under **System Settings → Privacy & Security → Open Anyway**.
 
 **One-line install** (opens the Setup Wizard in your browser):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/shiel-app/shiel-app/main/install.sh | bash
-```
-
-```powershell
-irm https://raw.githubusercontent.com/shiel-app/shiel-app/main/install.ps1 | iex
 ```
 
 Then `shiel` opens the app, and `shiel setup`, `shiel status`, `shiel update` and `shiel uninstall` do what they
