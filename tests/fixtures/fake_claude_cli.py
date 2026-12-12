@@ -22,8 +22,13 @@ def main():
 
     def log(entry):
         if log_path:
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"argv": args, **entry}) + "\n")
+            # One write() on an O_APPEND fd, so records from concurrent CLI processes never interleave or split.
+            data = (json.dumps({"argv": args, **entry}) + "\n").encode("utf-8")
+            fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
 
     def emit(obj):
         sys.stdout.write(json.dumps(obj) + "\n")

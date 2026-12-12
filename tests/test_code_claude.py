@@ -139,9 +139,25 @@ class ClaudeAdapterTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def logs(self):
-        with open(self.log) as f:
-            # The fake CLI may be mid-write; only a line ending in a newline is complete.
-            return [json.loads(x) for x in f if x.endswith("\n")]
+        try:
+            with open(self.log, encoding="utf-8") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            return []
+        out = []
+        for x in lines:
+            # The fake CLI may be mid-write: skip anything that is not a complete JSON record.
+            if not x.endswith("\n"):
+                continue
+            try:
+                out.append(json.loads(x))
+            except ValueError:
+                continue
+        return out
+
+    def logged(self, pred):
+        """Wait for the fake CLI to log a record matching pred (control requests are sent asynchronously)."""
+        return wait_for(lambda: any(pred(e) for e in self.logs()))
 
     def turn(self, s, text, n=1):
         self.hub.prompt(s.id, text)
@@ -298,8 +314,8 @@ class ClaudeAdapterTests(unittest.TestCase):
         self.assertIn("sub_chunk", [f["type"] for f in s.frames])
 
         self.hub.set_prefs(s.id, {"mode": "manual", "model": "opus"})
-        self.assertTrue(any(e.get("control") == "set_model" and e["req"]["model"] == "opus" for e in self.logs()))
-        self.assertTrue(any(e.get("control") == "set_permission_mode" and e["req"]["mode"] == "default" for e in self.logs()))
+        self.assertTrue(self.logged(lambda e: e.get("control") == "set_model" and e["req"]["model"] == "opus"))
+        self.assertTrue(self.logged(lambda e: e.get("control") == "set_permission_mode" and e["req"]["mode"] == "default"))
 
         pts = self.hub.rewind_points(s.id)
         self.assertEqual(len(pts), 1)
@@ -310,7 +326,7 @@ class ClaudeAdapterTests(unittest.TestCase):
         forked = self.hub.open(forked_sid, self.P)
         self.assertEqual(forked.agent, "claude")
         self.turn(forked, "after fork")
-        self.assertTrue(any("--fork-session" in e["argv"] for e in self.logs()))
+        self.assertTrue(self.logged(lambda e: "--fork-session" in e["argv"]))
 
         rw = self.hub.rewind(s.id, pts[0]["pid"], files=True)
         self.assertEqual(rw["files"], ["a.py"])
