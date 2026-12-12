@@ -140,7 +140,8 @@ class ClaudeAdapterTests(unittest.TestCase):
 
     def logs(self):
         with open(self.log) as f:
-            return [json.loads(x) for x in f]
+            # The fake CLI may be mid-write; only a line ending in a newline is complete.
+            return [json.loads(x) for x in f if x.endswith("\n")]
 
     def turn(self, s, text, n=1):
         self.hub.prompt(s.id, text)
