@@ -548,11 +548,15 @@ class InstallScript(unittest.TestCase):
                        check=True, capture_output=True)
         _touch(os.path.join(app, "venv", "bin", "python"), "#!/bin/sh\nexit 0\n")
         os.chmod(os.path.join(app, "venv", "bin", "python"), 0o755)
-        r = self._run(home, script, app, "v0.2.0", {"PATH": "/usr/bin:/bin:" + os.path.dirname(shutil.which("git"))})
+        # The fake curl copies this file for every download (on Linux, the Node.js bundling step runs too).
+        blank = os.path.join(td, "blank")
+        _touch(blank, "")
+        env = {"PATH": "/usr/bin:/bin:" + os.path.dirname(shutil.which("git")), "FAKE_TARBALL": blank}
+        r = self._run(home, script, app, "v0.2.0", env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(_read(os.path.join(app, "VERSION")), "0.2.0\n")
         self.assertEqual(_read(os.path.join(app, ".shiel-ref")), "v0.2.0\n")
-        r = self._run(home, script, app, "main", {"PATH": "/usr/bin:/bin:" + os.path.dirname(shutil.which("git"))})
+        r = self._run(home, script, app, "main", env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(_read(os.path.join(app, "VERSION")), "0.3.0-dev\n")
 

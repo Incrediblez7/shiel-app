@@ -16,6 +16,7 @@ import server
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = ROOT / "static"
+REAL_COMMAND = filepicker._command
 
 
 def done(returncode=0, out=b"", err=b""):
@@ -23,6 +24,12 @@ def done(returncode=0, out=b"", err=b""):
 
 
 class Picker(unittest.TestCase):
+    def setUp(self):
+        # CI has no zenity or kdialog; the chooser command itself is not under test here.
+        patcher = patch.object(filepicker, "_command", return_value=["chooser"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_returns_the_chosen_path_without_a_trailing_slash(self):
         with patch.object(filepicker, "available", return_value=True), \
                 patch.object(filepicker.subprocess, "run", return_value=done(out=b"/Users/me/Projects/app/\n")) as run:
@@ -74,7 +81,7 @@ class Picker(unittest.TestCase):
 
     def test_macos_prompt_is_escaped(self):
         with patch.object(filepicker.sys, "platform", "darwin"):
-            argv = filepicker._command("folder", 'Say "hi"', None)
+            argv = REAL_COMMAND("folder", 'Say "hi"', None)
         self.assertEqual(argv[0], "osascript")
         self.assertIn('choose folder with prompt "Say \\"hi\\""', argv[-1])
 
