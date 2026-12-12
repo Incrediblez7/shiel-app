@@ -1,6 +1,7 @@
 // Shared pieces of the session panel's two providers (panel-chat.js "Overview", panel-code.js
 // "Overview"): number formatters, small DOM builders, collapsible sections, the context-window
-// diagram, the token bar, and the "Tools used" / "Connectors used" sections.
+// diagram, the token bar, the "Tools used" / "Connectors used" sections and the "Privacy" section
+// (rows built by privacy.js).
 // Exposes window.PanelCommon. Pure DOM building, no fetching, no state beyond two tiny maps.
 // Load this before panel-chat.js.
 (() => {
@@ -363,7 +364,23 @@
       { summary: `${plural(list.length, "connector")} · ${plural(callsOf(list), "call")}` });
   }
 
+  // The "Privacy" section: the rows the strip button's popover shows (privacy.js builds them), plus its footnote.
+  // It is marked data-privacy so a change of facts can swap just this section (repaintPrivacy) and leave the rest alone.
+  function privacySection(scope) {
+    const P = window.Privacy;
+    if (!P?.renderRows) return null;
+    const sec = section("Privacy", null, P.renderRows(scope), el("p", "pc-note", P.foot));
+    sec.dataset.privacy = scope;
+    return sec;
+  }
+  function repaintPrivacy(body, scope) {
+    const old = body?.querySelector(":scope > [data-privacy]");
+    const fresh = old && privacySection(scope);
+    if (fresh) old.replaceWith(fresh);
+  }
+
   window.PanelCommon = {
+    privacySection, repaintPrivacy,
     el, isNum, fmtN, full, fmtChars, clampPct, fmtPct, cap,
     section, row, num, chip, empty, meter, collapsible, readOpen, line, plural,
     contextDiagram, stackBar, usageRows, toolsSection, connectorsSection,

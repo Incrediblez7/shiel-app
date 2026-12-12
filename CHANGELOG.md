@@ -8,6 +8,7 @@ pre-releases.
 
 ## [Unreleased]
 
+- The privacy indicator moved from the composer to the top bar as an icon button (a lock, a globe, or a question mark), and the Details panel now has a Privacy section listing what stays on this computer and what goes outside.
 - Gemma 4 models use a full-size (f16) KV cache, which decodes 20-30% faster on Apple GPUs for about 0.5 GiB more memory at 32K context; new entries get it from the catalog's `kv_type`, and an existing `models.json` entry opts in with `"kv_type": "f16"`
 - The model server's K and V cache types are never mixed (5-9x slower on Apple GPUs): a lone `-ctk` or `-ctv` in `extra_args` sets both sides, and if they differ, K wins with a warning
 - The model server's prompt cache is now sized to the machine's memory (512 MB on 8 GB, 2 GB on 16 GB, 4 GB on 32 GB) instead of 8 GB, so models stay within their memory budget; `cache_ram_mib` in `models.json` overrides it.

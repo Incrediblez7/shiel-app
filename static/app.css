@@ -356,6 +356,9 @@ body[data-page="settings"] .account, body[data-page="archive"] .archive-btn, bod
   #openDrawer { grid-column: 1; justify-self: start; }
   .modes { grid-column: 2; margin: 0; }
   .modes button { height: 2.5rem; padding: 0 .85rem; }
+  /* narrow phones: tighter tabs leave air between the centered mode switch and the Privacy / New buttons */
+  @media (max-width: 430px) { .modes button { padding: 0 .65rem; } }
+  @media (max-width: 380px) { .modes button { padding: 0 .5rem; } }
   .topbar .model { display: none; }
   #newChatTop { grid-column: 3; justify-self: end; }
 

@@ -1,8 +1,12 @@
-// Privacy pill: what stays on this computer and what goes outside, for the open chat or Code session.
-// A quiet pill sits in each composer's option row (Chat: after Search; Code: at the end). Pressing it opens a
-// small popover (a bottom sheet on a phone) that lists, in plain words:
+// Privacy indicator: what stays on this computer and what goes outside, for the open chat or Code session.
+// One icon button (#privacyTop) sits in the top strip, just before #newChatTop, in Chat and Code (hidden without
+// shifting the strip in Image mode and on full pages such as Settings: privacy.css). Its icon is a lock (here), a
+// globe (outside) or a question mark (unknown) for the summary, and its scope follows the mode. Pressing it opens a
+// small popover under it (a bottom sheet on a phone) that lists, in plain words:
 //   Chat   Model, Web search, Connectors
 //   Code   Agent, Model, Web search, Connectors, Sandbox
+// The Details panel (panel-chat.js, panel-code.js) shows the same rows in its own "Privacy" section, built by
+// Privacy.renderRows(scope) so the markup lives here only; panels repaint it on the "shiel:privacy" event.
 // Each line says "Stays here", "Goes outside" or "Unknown". Unknown is shown when the page can't tell.
 //
 // Where the facts come from (all already in the page; nothing new on the server):
@@ -13,7 +17,8 @@
 //              stays on your network (a private address) or goes outside (anything else)
 //   Code       GET /api/code/sessions/<id>/environment for the agent, and "shiel:codestate" for the sandbox
 //
-//   window.Privacy = { facts(scope), refresh(), mount() }
+//   window.Privacy = { facts(scope), renderRows(scope), foot, refresh(), mount() }
+//   window event "shiel:privacy" (no detail): the facts may have changed; repaint any mounted rows
 //
 // Touch: acts on click only, closes on a click outside, Esc or the sheet's scrim; the list keeps its own scroll
 // (privacy.css); a phone sheet follows a downward drag (sheetdrag.js).
@@ -29,6 +34,7 @@
   };
   const TAG = { here: "Stays here", outside: "Goes outside", unknown: "Unknown" };
   const LABEL = { here: "On this computer", outside: "Uses the internet", unknown: "Privacy" };
+  const FOOT = "Stays here means it never leaves this computer. Goes outside means it is sent over the internet.";
   const ICON = { here: SVG.lock, outside: SVG.globe, unknown: SVG.help };
 
   // ---------------------------------------------------------------- what the page knows
@@ -135,16 +141,10 @@
     return { title: scope === "code" ? "Privacy for this session" : "Privacy for this chat", rows, summary };
   }
 
-  // ---------------------------------------------------------------- the pill
-  const pills = new Set();   // { btn, scope }
-  function makePill(scope) {
-    const btn = el("button", "pill privacy-pill");
-    btn.type = "button";
-    btn.setAttribute("aria-haspopup", "dialog");
-    btn.setAttribute("aria-expanded", "false");
-    btn.dataset.scope = scope;
-    btn.append(el("span", "privacy-ico"), el("span", "privacy-lbl lbl"));   // .lbl: icon only on a phone, like the other composer pills
-    const rec = { btn, scope };
+  // ---------------------------------------------------------------- the strip button
+  const pills = new Set();   // { btn, scope } (scope is read when used: the strip button follows the mode)
+  function makePill(btn) {
+    const rec = { btn, get scope() { return document.body.dataset.mode === "code" ? "code" : "chat"; } };
     pills.add(rec);
     btn.addEventListener("click", (e) => { e.preventDefault(); toggle(rec); });
     paint(rec);
@@ -152,15 +152,17 @@
   }
   function paint(rec) {
     const sum = facts(rec.scope).summary;
-    if (rec.btn.dataset.state === sum) return;
+    const key = rec.scope + sum;
+    if (rec.btn.dataset.state === sum && rec.btn.dataset.paint === key) return;
     rec.btn.dataset.state = sum;
-    rec.btn.querySelector(".privacy-ico").innerHTML = ICON[sum];
-    rec.btn.querySelector(".privacy-lbl").textContent = LABEL[sum];
+    rec.btn.dataset.paint = key;
+    rec.btn.innerHTML = ICON[sum];
     rec.btn.setAttribute("aria-label", "Privacy: " + LABEL[sum]);
   }
   function paintAll() {
     for (const r of [...pills]) { if (!r.btn.isConnected) { pills.delete(r); if (cur?.rec === r) closePop(); continue; } paint(r); }
     if (cur) render();
+    dispatchEvent(new CustomEvent("shiel:privacy"));
   }
 
   // ---------------------------------------------------------------- the popover
@@ -187,11 +189,17 @@
     if (r.note) row.append(el("p", "pv-note", r.note));
     return row;
   }
+  // the rows for one scope as a fragment (the popover and the Details panel both use it)
+  function renderRows(scope) {
+    const frag = document.createDocumentFragment();
+    frag.append(...facts(scope).rows.map(rowEl));
+    return frag;
+  }
   function render() {
     if (!cur) return;
     const f = facts(cur.rec.scope);
     const body = cur.pop.querySelector(".pv-body");
-    body.replaceChildren(...f.rows.map(rowEl));
+    body.replaceChildren(renderRows(cur.rec.scope));
     cur.pop.querySelector(".pv-head").textContent = f.title;
     place();
   }
@@ -209,7 +217,8 @@
     if (natural > room) pop.style.maxHeight = Math.round(room) + "px";
     const w = pop.offsetWidth, h = pop.offsetHeight;
     pop.style.top = Math.round(up ? Math.max(pad, r.top - h - gap) : Math.min(vh - h - pad, r.bottom + gap)) + "px";
-    pop.style.left = Math.round(Math.max(pad, Math.min(r.left, innerWidth - w - pad))) + "px";
+    // the strip button sits at the right: line the popover's right edge up with the button's
+    pop.style.left = Math.round(Math.max(pad, Math.min(r.right - w, innerWidth - w - pad))) + "px";
     window.Anim?.origin(pop, r, { up });
   }
 
@@ -223,7 +232,7 @@
     pop.tabIndex = -1;
     const head = el("div", "pill-menu-head pv-head");
     pop.append(head, el("div", "pv-body"));
-    pop.append(el("p", "pv-foot", "Stays here means it never leaves this computer. Goes outside means it is sent over the internet."));
+    pop.append(el("p", "pv-foot", FOOT));
     let scrim = null;
     if (phone) { scrim = el("div", "pill-scrim"); scrim.addEventListener("click", () => closePop()); document.body.append(scrim); }
     document.body.append(pop);
@@ -277,20 +286,13 @@
   }
 
   // ---------------------------------------------------------------- mounting
-  function has(row) { return [...pills].some((r) => r.btn.parentNode === row); }
   function mount() {
-    const chatRow = document.querySelector("#composer .tools");
-    if (chatRow && !has(chatRow)) {
-      const { btn } = makePill("chat");
-      const after = document.getElementById("webToggle");
-      if (after && after.parentNode === chatRow) after.after(btn); else chatRow.append(btn);
-    }
-    const codeRow = document.querySelector("#view-code .composer .tools");
-    if (codeRow && !has(codeRow)) codeRow.append(makePill("code").btn);
+    const btn = document.getElementById("privacyTop");
+    if (btn && ![...pills].some((r) => r.btn === btn)) makePill(btn);
     paintAll();
   }
 
-  window.Privacy = { facts, refresh: paintAll, mount };
+  window.Privacy = { facts, renderRows, foot: FOOT, refresh: paintAll, mount };
 
   addEventListener("shiel:codestate", (e) => {
     const d = e.detail || {};
@@ -300,12 +302,10 @@
     paintAll();
   });
   addEventListener("shiel:chatstate", () => paintAll());
-  addEventListener("modechange", () => { paintAll(); });
+  addEventListener("modechange", () => { closePop(); paintAll(); });
   addEventListener("hashchange", () => { loadConnectors().then(paintAll); });
   window.Api?.onSettings(() => paintAll());
 
-  const codeView = document.getElementById("view-code");
-  if (codeView) new MutationObserver(() => mount()).observe(codeView, { childList: true });
   mount();
   loadModels().then(paintAll);
   loadConnectors().then(paintAll);

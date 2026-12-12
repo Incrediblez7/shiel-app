@@ -1,9 +1,12 @@
-/* The privacy pill and its popover (privacy.js). Built on .pill, .pill-menu and the phone .pill-sheet (shiel.css). */
-.privacy-pill { gap: .4rem; }
-.privacy-pill .privacy-ico { display: inline-grid; place-items: center; }
-.privacy-pill[data-state="here"] .ico { color: var(--ok); }
-.privacy-pill[data-state="outside"] .ico { color: var(--signal-text); }
-.privacy-pill[aria-expanded="true"] { background: var(--fill-2); color: var(--ink); }
+/* The privacy button in the strip, its popover (privacy.js; built on .pill-menu and the phone .pill-sheet from shiel.css) and the
+   rows as the Details panel shows them. */
+/* the strip button: quiet like the other icons on the ground; it only warns when something goes outside. Image mode
+   and full pages (Settings, Archive, Connectors) hide it with visibility, so the strip does not shift. */
+.privacy-top[data-state="outside"] { color: var(--signal-on-ground); }
+.privacy-top[aria-expanded="true"] { background: var(--ground-fill); color: var(--on-ground); }
+body[data-mode="image"] .privacy-top, body[data-page]:not([data-page=""]) .privacy-top { visibility: hidden; }
+/* phones: the strip is a 3-column grid; sit just left of the New button in the right-hand column */
+@media (max-width: 860px) { #privacyTop { grid-column: 3; justify-self: end; margin-right: calc(2.5rem + var(--s1)); } }
 
 .pv-pop { overscroll-behavior: contain; outline: none; }
 @media (min-width: 861px) { .pv-pop { width: min(21rem, calc(100vw - 1rem)); max-width: none; } }
@@ -30,5 +33,7 @@
 .pv-item-where.here { color: var(--ok); }
 .pv-more { color: var(--muted); }
 .pv-foot { margin: 0; padding: var(--s2) var(--s3) var(--s1); border-top: 1px solid var(--line); color: var(--muted); font: 400 var(--t-xs)/1.4 var(--font); }
-/* phones and narrow windows: icon only, the same size as the Search toggle (chat.css hides .lbl there) */
-@media (max-width: 860px) { .composer-bar .privacy-pill { width: 2.5rem; padding: 0; justify-content: center; gap: 0; } }
+/* the same rows inside a Details panel section: no inset (the section already has one), a hairline between rows */
+.sp-section .pv-row { padding: var(--s2) 0; }
+.sp-section .pv-row:first-child { padding-top: 0; }
+.sp-section .pv-row:last-child { padding-bottom: 0; }

@@ -2,7 +2,8 @@
 // model's window is, token usage, the settings, memories, documents and skills it loaded.
 // Read-only. Data: GET /api/chat-context (see the contract in the worker brief); it is refetched
 // when the open chat, its profile or its running state changes (app.js's "shiel:chatstate" event
-// {id, profile, busy}), so a finished reply refreshes the numbers.
+// {id, profile, busy}), so a finished reply refreshes the numbers. Its "Privacy" section (rows from privacy.js)
+// sits after the context window and repaints on the "shiel:privacy" event.
 (() => {
   "use strict";
   const C = window.PanelCommon;
@@ -289,12 +290,13 @@
       if (!S.error) out.push(empty(S.loaded ? "Nothing to show yet." : "Loading context…"));
     } else {
       const d = S.data;
-      const fns = [contextWindow, tokenUsage, (x) => C.toolsSection(x.tools), (x) => C.connectorsSection(x.connectors),
+      const fns = [contextWindow, () => C.privacySection("chat"), tokenUsage, (x) => C.toolsSection(x.tools), (x) => C.connectorsSection(x.connectors),
         settingsLoaded, skills, memories, knowledge];
       for (const f of fns) {
         try { const n = f(d); if (n) out.push(n); } catch (e) { console.error("panel-chat", e); }
       }
     }
+    if (!S.data) { const pv = C.privacySection("chat"); if (pv) out.push(pv); }
     const up = upNextBox();
     if (up) out.push(up);
     // Up next is kept between repaints: put the cursor back if it was typing there
@@ -347,6 +349,9 @@
     if (changedChat) { S.data = null; S.error = null; S.allMem = false; if (S.active) paint(); }
     schedule(400);
   });
+
+  // what stays here and what goes outside changed: swap that one section in place
+  addEventListener("shiel:privacy", () => { if (S.active) C.repaintPrivacy(S.body, "chat"); });
 
   // ---------------------------------------------------------------- register
   const provider = {

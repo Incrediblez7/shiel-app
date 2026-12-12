@@ -1,6 +1,7 @@
 // Side panel, Code mode: "Overview". Where the open session works (folder or worktree, branch,
 // permissions), how full its context is, the session's token usage, what is still running in the
-// background, and which files it changed.
+// background, and which files it changed. A "Privacy" section (rows from privacy.js) follows the environment
+// and repaints on the "shiel:privacy" event.
 // Data: GET /api/code/sessions/<sid>/environment?project=<path>. code.js sends "shiel:codestate"
 // {sid, project, busy, alive, reason} when a session opens or closes, when it starts or stops
 // working, and (throttled) when a step that can change files finishes. Background processes outlive
@@ -395,12 +396,15 @@
     if (!S.data) {
       if (!S.error) out.push(empty(S.loaded ? "Nothing to show yet." : "Loading environment…"));
     } else {
-      for (const f of [environment, contextUsage, tokens, running, scheduled, (x) => C.toolsSection(x.tools), (x) => C.connectorsSection(x.connectors), changes, finishWorktree, agent]) {
+      for (const f of [environment, () => C.privacySection("code"), contextUsage, tokens, running, scheduled, (x) => C.toolsSection(x.tools), (x) => C.connectorsSection(x.connectors), changes, finishWorktree, agent]) {
         try { const n = f(S.data); if (n) out.push(n); } catch (e) { console.error("panel-code", e); }
       }
     }
+    if (!S.data) { const pv = C.privacySection("code"); if (pv) out.push(pv); }
     S.body.replaceChildren(...out);
   }
+  // what stays here and what goes outside changed: swap that one section in place
+  addEventListener("shiel:privacy", () => { if (S.active) C.repaintPrivacy(S.body, "code"); });
 
   // ---------------------------------------------------------------- loading
   async function load() {
