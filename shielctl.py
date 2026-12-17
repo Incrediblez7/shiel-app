@@ -6,7 +6,7 @@ Commands:
   shiel start     Start Shiel and any managed background services
   shiel stop      Stop Shiel services
   shiel restart   Restart Shiel services
-  shiel status    Show whether Shiel and its model server are running
+  shiel status    Show whether Shiel, its model server and (if started) the API port are running
   shiel open      Open Shiel in your default browser
   shiel setup     Open the interactive Setup Wizard to change models or add features
   shiel bench     Benchmark eligible inference engines on Linux, keep the fastest and delete the rest
@@ -16,6 +16,13 @@ Commands:
                   --version vX.Y.Z picks one)
   shiel uninstall Remove Shiel from this computer (--dry-run lists what would go; --keep-config keeps
                   settings, accounts and keys; --yes skips the question)
+
+Without a service manager (launchd/systemd) `shiel start` runs the parts as detached processes and records
+their pids in <config>/pids.json. It then waits (START_TIMEOUT) until the web app answers /api/config, and
+exits 1 with the log tail of whatever died (or never answered) instead of claiming success. A hand-written
+config (webui.json with no stack.json) works: the model server address comes from webui.json "upstream" and
+the API proxy starts when <config>/api-proxy.json exists (the Setup Wizard always writes stack.json, and
+writes api-proxy.json only when the API is on, so wizard installs follow stack["api"] as before).
 
 Standard library only.
 """
@@ -43,6 +50,12 @@ import setup_apply  # noqa: E402
 import setup_server  # noqa: E402
 from shiel.ops import uninstaller  # noqa: E402
 from shiel.ops import updater  # noqa: E402
+
+
+START_TIMEOUT = 15.0   # seconds `shiel start` waits for the web app to answer
+START_POLL = 0.25      # seconds between checks while waiting
+STOP_TIMEOUT = 10.0    # seconds `shiel stop` waits for recorded processes to exit before killing them
+LOG_TAIL_LINES = 15    # log lines shown for a part that failed to start
 
 
 def _load_stack(paths):
@@ -78,6 +91,47 @@ def _app_url(paths):
     if ":" in host:
         host = f"[{host}]"
     return f"http://{host}:{int(cfg.get('port') or 8090)}"
+
+
+def _webui_cfg(paths):
+    """webui.json as a dict ({} when missing or unreadable)."""
+    cfg = setup_apply._read_json(os.path.join(paths["config_dir"], "webui.json"), {})
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _api_proxy_config_path(paths):
+    """The API proxy's config file, found the way api_proxy.py finds it (SHIEL_API_PROXY_CONFIG, else config dir)."""
+    return hostos.env("API_PROXY_CONFIG") or os.path.join(paths["config_dir"], "api-proxy.json")
+
+
+def _api_url(paths):
+    """The API proxy's local address from api-proxy.json listen/port (defaults 127.0.0.1:8081, as api_proxy.py)."""
+    cfg = setup_apply._read_json(_api_proxy_config_path(paths), {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    host = str(cfg.get("listen") or "127.0.0.1")
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{int(cfg.get('port') or 8081)}"
+
+
+def _pid_alive(pid):
+    """Whether a recorded pid is still running. Uses setup_apply's check, which on Windows queries the
+    process instead of calling os.kill(pid, 0) (that would terminate it there)."""
+    try:
+        return setup_apply._pid_alive(int(pid))
+    except (ValueError, TypeError):
+        return False
+
+
+def _log_tail(path, n=LOG_TAIL_LINES):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return "".join(f.readlines()[-n:]).rstrip()
+    except OSError:
+        return ""
 
 
 def _service_names(stack):
@@ -119,38 +173,72 @@ def cmd_start(paths, stack):
             return 0
 
     # Fallback: start detached processes directly
+    app_url = _app_url(paths)
+    pid_path = os.path.join(paths["config_dir"], "pids.json")
+    if _ping(app_url + "/api/config"):
+        recorded = setup_apply._read_json(pid_path, {})
+        if recorded.get("app") and _pid_alive(recorded["app"]):
+            print(f"Shiel is already running ({app_url}).")
+            return 0
+        print(f"Error: another process already answers on {app_url}, so Shiel was not started.\n"
+              f'Stop it, or set a different "port" in {os.path.join(paths["config_dir"], "webui.json")}.')
+        return 1
+
     py = setup_apply._python_bin(paths["app_dir"])
     os.makedirs(paths["logs_dir"], mode=0o700, exist_ok=True)   # the server log carries the one-time setup token
     env = {**os.environ, "SHIEL_CONFIG_DIR": paths["config_dir"]}
-    pids = {}
-    if stack and stack.get("backend") == "managed" and stack.get("model_path"):
-        logf = os.path.join(paths["logs_dir"], "llama-server.log")
-        srv_spec = setup_apply.engine_server_spec(stack, paths)
+    procs = {}   # name -> (Popen, log path), in start order
+
+    def spawn(name, argv, logname, cwd, child_env):
+        logf = os.path.join(paths["logs_dir"], logname)
         with open(logf, "ab") as lf:
-            kw = {
-                "cwd": srv_spec.get("working_dir") or paths["app_dir"],
-                "stdout": lf,
-                "stderr": lf,
-                "env": {**env, **(srv_spec.get("env") or {})},
-            }
+            kw = {"cwd": cwd, "stdout": lf, "stderr": lf, "env": child_env}
             if sys.platform != "win32":
                 kw["start_new_session"] = True
-            pids["server"] = subprocess.Popen(srv_spec["argv"], **kw).pid
-    logf = os.path.join(paths["logs_dir"], "webui.log")
-    with open(logf, "ab") as lf:
-        kw = {"cwd": paths["app_dir"], "stdout": lf, "stderr": lf, "env": env}
-        if sys.platform != "win32":
-            kw["start_new_session"] = True
-        pids["app"] = subprocess.Popen([py, "-I", os.path.join(paths["app_dir"], "server.py")], **kw).pid
-    if stack and stack.get("api"):   # the model API proxy, when the wizard turned it on
-        with open(os.path.join(paths["logs_dir"], "apiproxy.log"), "ab") as lf:
-            kw = {"cwd": paths["app_dir"], "stdout": lf, "stderr": lf, "env": env}
-            if sys.platform != "win32":
-                kw["start_new_session"] = True
-            pids["apiproxy"] = subprocess.Popen([py, "-I", os.path.join(paths["app_dir"], "api_proxy.py")], **kw).pid
-    setup_apply._write_json(os.path.join(paths["config_dir"], "pids.json"), pids)
-    print("Started Shiel in the background.")
-    return 0
+            procs[name] = (subprocess.Popen(argv, **kw), logf)
+
+    if stack and stack.get("backend") == "managed" and stack.get("model_path"):
+        srv_spec = setup_apply.engine_server_spec(stack, paths)
+        spawn("server", srv_spec["argv"], "llama-server.log", srv_spec.get("working_dir") or paths["app_dir"],
+              {**env, **(srv_spec.get("env") or {})})
+    spawn("app", [py, "-I", os.path.join(paths["app_dir"], "server.py")], "webui.log", paths["app_dir"], env)
+    # The model API proxy: when the wizard turned it on, or (hand-written config, no stack.json) when
+    # api-proxy.json exists.
+    wants_api = bool(stack.get("api")) if stack else os.path.isfile(_api_proxy_config_path(paths))
+    if wants_api:
+        spawn("apiproxy", [py, "-I", os.path.join(paths["app_dir"], "api_proxy.py")], "apiproxy.log",
+              paths["app_dir"], env)
+
+    deadline = time.monotonic() + START_TIMEOUT
+    up = False
+    while True:
+        if any(p.poll() is not None for p, _ in procs.values()):
+            break
+        if _ping(app_url + "/api/config") and procs["app"][0].poll() is None:
+            up = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(START_POLL)
+    if up and any(p.poll() is not None for p, _ in procs.values()):
+        up = False
+
+    running = {name: p.pid for name, (p, _) in procs.items() if p.poll() is None}
+    setup_apply._write_json(pid_path, running)   # never a pid that already exited
+    if up:
+        print("Started Shiel in the background.")
+        return 0
+    labels = {"server": "The model server", "app": "The web app", "apiproxy": "The API proxy"}
+    failed = [n for n, (p, _) in procs.items() if p.poll() is not None]
+    print("Error: Shiel did not start.")
+    for name in failed or ["app"]:
+        why = "exited" if name in failed else f"did not answer on {app_url} within {START_TIMEOUT:g} s"
+        logf = procs[name][1]
+        print(f"{labels[name]} {why}. Log: {logf}")
+        tail = _log_tail(logf)
+        if tail:
+            print(tail)
+    return 1
 
 
 def cmd_stop(paths, stack):
@@ -165,11 +253,28 @@ def cmd_stop(paths, stack):
 
     pid_path = os.path.join(paths["config_dir"], "pids.json")
     pids = setup_apply._read_json(pid_path, {})
+    live = []
     for _, pid in pids.items():
         try:
             os.kill(int(pid), signal.SIGTERM)
+            live.append(int(pid))
         except (OSError, ValueError):
             pass
+    # Wait for them to exit (a restart starts right after: the old web app must not still hold the port),
+    # then SIGKILL whatever ignored SIGTERM. Only the recorded pids are touched.
+    deadline = time.monotonic() + STOP_TIMEOUT
+    while live and time.monotonic() < deadline:
+        live = [p for p in live if _pid_alive(p)]
+        if live:
+            time.sleep(START_POLL)
+    live = [p for p in live if _pid_alive(p)]
+    for pid in live:
+        try:
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except OSError:
+            pass
+    if live:
+        print(f"Killed {len(live)} process(es) that did not stop in {STOP_TIMEOUT:g} s.")
     if os.path.isfile(pid_path):
         try:
             os.remove(pid_path)
@@ -180,13 +285,27 @@ def cmd_stop(paths, stack):
 
 
 def cmd_status(paths, stack):
+    """Show the web app, the model server (stack.json "upstream", else webui.json "upstream", else
+    127.0.0.1:8080) and, when pids.json records an API proxy, the API port. A recorded app pid that is
+    gone while the port still answers means another process is there: reported as stopped, exit 1."""
     local = _app_url(paths)
     url = (stack or {}).get("access_url") or local
-    upstream = (stack or {}).get("upstream") or "http://127.0.0.1:8080"
-    app_ok = _ping(local + "/api/config")
+    webui = _webui_cfg(paths)
+    upstream = (stack or {}).get("upstream") or webui.get("upstream") or "http://127.0.0.1:8080"
+    pids = setup_apply._read_json(os.path.join(paths["config_dir"], "pids.json"), {})
+    answers = _ping(local + "/api/config")
+    foreign = answers and bool(pids.get("app")) and not _pid_alive(pids["app"])
+    app_ok = answers and not foreign
     llm_ok = _ping(upstream.rstrip("/") + "/health") or _ping(upstream.rstrip("/") + "/v1/models")
-    print(f"Shiel web app : {'running' if app_ok else 'stopped'} ({url})")
+    if foreign:
+        print(f"Shiel web app : stopped (another process answers on {url})")
+    else:
+        print(f"Shiel web app : {'running' if app_ok else 'stopped'} ({url})")
     print(f"Model server  : {'running' if llm_ok else 'stopped'} ({upstream})")
+    if pids.get("apiproxy"):
+        api = _api_url(paths)
+        api_ok = _ping(api + "/health") or _ping(api + "/v1/models")
+        print(f"API port      : {'running' if api_ok else 'stopped'} ({api})")
     if stack:
         print(f"Model         : {stack.get('model_name') or stack.get('model_id')}")
         eng = stack.get("engine") or {}
@@ -203,6 +322,8 @@ def cmd_status(paths, stack):
             problem = ""
         if problem:
             print(f"Engine problem: {problem}")
+    elif webui.get("model_name") or webui.get("model_id"):
+        print(f"Model         : {webui.get('model_name') or webui.get('model_id')}")
     print(f"Config folder : {paths['config_dir']}")
     return 0 if app_ok else 1
 
