@@ -1293,6 +1293,10 @@ class ExternalEndpointWorker(EngineWorker):
         return self.unload_model(model_id)
 
     def _probe_url(self, base_url: str, spec: Any) -> bool:
+        if _spec_get(spec, "provider"):
+            # A provider's endpoint (providers.json) isn't probed on every health check: no internet traffic
+            # while idle. It counts as healthy while its key is configured.
+            return bool(_spec_get(spec, "api_key"))
         headers = _auth_headers(str(_spec_get(spec, "api_key", "") or ""))
         for path in ("/health", "/v1/models"):
             status, _ = self._http("GET", f"{base_url}{path}", None, headers, 3.0)

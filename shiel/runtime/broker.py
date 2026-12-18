@@ -1746,7 +1746,9 @@ class ModelBroker:
             for spec in specs:
                 self._ensure_state_locked(spec)
             models_out = [{**self._states[s.id].to_dict(), "name": s.name, "engine": s.engine,
-                           **({"lora": loras[s.id]} if loras.get(s.id) else {})} for s in specs]
+                           **({"lora": loras[s.id]} if loras.get(s.id) else {}),
+                           **({"remote": True, "provider_id": s.provider} if getattr(s, "provider", "") else {})}
+                          for s in specs]
             for mid, rt in self._states.items():
                 if not any(s.id == mid for s in specs):
                     models_out.append(rt.to_dict())

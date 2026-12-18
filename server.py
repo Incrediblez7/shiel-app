@@ -132,6 +132,7 @@ from shiel.accounts import auth  # noqa: E402  (built-in authentication and GitH
 from shiel.runtime import memctl  # noqa: E402  (memory/VRAM snapshot for runtime status)
 from shiel.runtime import registry  # noqa: E402  (multi-model registry and alias fallback)
 from shiel.runtime import compat  # noqa: E402  (non-llama model servers: kind, context size, request translation)
+from shiel.runtime import providers  # noqa: E402  (API keys for OpenAI, Anthropic... models)
 from version import __version__  # noqa: E402  (VERSION file; releases are tagged v<version>)
 import filepicker  # noqa: E402  (the OS file/folder chooser behind the "Browse…" buttons)
 from shiel.ops import updater  # noqa: E402  (Settings → Data's "Check for updates": GitHub releases, on request only)
@@ -351,7 +352,7 @@ def _compact_model_entry(m):
     if not mid:
         return None
     lora_val = d.get("lora")
-    return {
+    entry = {
         "id": mid,
         "name": str(d.get("name") or mid),
         "thinking": d.get("thinking", True) is not False,
@@ -364,6 +365,37 @@ def _compact_model_entry(m):
         "ctx": int(d.get("ctx") or 0),
         "est_total_gb": float(d.get("est_total_gb") or 0.0),
     }
+    if d.get("provider"):   # a model at a provider (providers.json): its conversations leave this computer
+        pid = str(d["provider"])
+        entry["remote"] = True
+        entry["provider"] = str((providers.default().get(pid) or {}).get("label") or pid)
+        entry["provider_id"] = pid
+    return entry
+
+
+def _provider_visible(entry, email):
+    """False for a provider model this account may not use (its provider's access is "admins")."""
+    if not entry.get("remote") or telemetry.is_admin(email, CFG):
+        return True
+    return providers.default().access(entry.get("provider_id") or "") == "everyone"
+
+
+def _model_hidden_from(model_id, email):
+    """True when model_id names a provider model the account may not use (Chat refuses it)."""
+    try:
+        spec = _resolve_registry_spec(model_id)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(spec is not None and spec.provider and not telemetry.is_admin(email, CFG)
+                and providers.default().access(spec.provider) != "everyone")
+
+
+def _models_for(payload, email):
+    """payload (from _models_payload) without the provider models this account may not use (admins see all)."""
+    out = dict(payload)
+    out["models"] = [m for m in payload["models"] if _provider_visible(m, email)]
+    out["multi_model"] = len(out["models"]) > 1
+    return out
 
 
 def _models_payload(online=None):
@@ -1084,6 +1116,9 @@ def _effort_levels(mid):
     model an alias that isn't a registry model (a llama-server started without --alias reports its
     file path) still counts, as before."""
     mid = _clean_model_id(mid) or MODEL_ID
+    spec = _resolve_registry_spec(mid) if mid != MODEL_ID else None
+    if spec is not None and spec.provider:
+        return None   # a provider's model: /props is llama-server's, and says nothing about it
     now = time.time()
     hit = _EFFORT_LEVELS.get(mid)
     if hit and now - hit[0] < (EFFORT_LEVELS_TTL if hit[1] is not None else 60):
@@ -3393,7 +3428,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if imageskill.handle(self, "GET", path, q, owner):
             return
-        if imagegen.handle(self, "GET", path, q, owner, lambda: STORE.get_settings(owner), self._json_body):
+        if imagegen.handle(self, "GET", path, q, owner, lambda: STORE.get_settings(owner), self._json_body,
+                           telemetry.is_admin(email, CFG)):
             return
         if codemode.handle(self, "GET", path, q, email, owner, self._json_body):
             return
@@ -3406,7 +3442,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             return self._config(email)
         if path == "/api/models":
-            return self._json(200, _models_payload())
+            return self._json(200, _models_for(_models_payload(), email))
         if path == "/api/runtime/status":
             return self._runtime_status(email)
         if path == "/api/update-check":   # the user pressed "Check for updates"; answers are cached for an hour
@@ -3517,7 +3553,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if admin.handle(self, "POST", path, {}, email, self._admin_ctx()):
             return
-        if imagegen.handle(self, "POST", path, {}, owner, lambda: STORE.get_settings(owner), self._json_body):
+        if imagegen.handle(self, "POST", path, {}, owner, lambda: STORE.get_settings(owner), self._json_body,
+                           telemetry.is_admin(email, CFG)):
             return
         if codemode.handle(self, "POST", path, {}, email, owner, self._json_body):
             return
@@ -3668,7 +3705,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if admin.handle(self, "DELETE", path, {}, email, self._admin_ctx()):
             return
-        if imagegen.handle(self, "DELETE", path, {}, owner, lambda: STORE.get_settings(owner), self._json_body):
+        if imagegen.handle(self, "DELETE", path, {}, owner, lambda: STORE.get_settings(owner), self._json_body,
+                           telemetry.is_admin(email, CFG)):
             return
         if codemode.handle(self, "DELETE", path, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query),
                            email, owner, self._json_body):
@@ -4163,7 +4201,7 @@ class Handler(BaseHTTPRequestHandler):
             info["lora_available"] = _probe_lora_upstream(timeout=3)
         except OSError:
             pass
-        models_info = _models_payload(online=info["online"])
+        models_info = _models_for(_models_payload(online=info["online"]), email)
         info["models"] = models_info["models"]
         info["multi_model"] = models_info["multi_model"]
         # the broker's default (Admin > Models > Make default), not the static webui.json model
@@ -4200,6 +4238,7 @@ class Handler(BaseHTTPRequestHandler):
                 "vision": s.vision,
                 "ctx": s.ctx,
                 "est_total_gb": s.est_total_gb,
+                **({"remote": True, "provider_id": s.provider} if getattr(s, "provider", "") else {}),
             })
         return self._json(200, {
             "models": models_out,
@@ -4363,6 +4402,9 @@ class Handler(BaseHTTPRequestHandler):
         chat["profile"] = prof["id"]
         raw_model = _clean_model_id(body.get("model"))
         chat_model = _clean_model_id(chat.get("model"))
+        wanted = raw_model or chat_model   # a provider model its admin keeps to admins
+        if wanted and _model_hidden_from(wanted, email):
+            return self._json(403, {"error": "This model is for admins only."})
         mode = req.get("mode")   # simple controls: the server picks model and thinking; never sent upstream
         resolved = None
         if isinstance(mode, str) and not raw_model and "reasoning_effort" not in body:

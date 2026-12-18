@@ -79,6 +79,7 @@ import hostos
 from shiel.chat import compaction
 from shiel.chat import store as store_mod
 from shiel.ops import telemetry
+from shiel.runtime import providers
 
 DEFAULT_DAEMON = "http://127.0.0.1:4170"
 SERVICE = hostos.default_service("code")   # local.shiel.code (launchd) or shiel-code (systemd)
@@ -468,7 +469,19 @@ def _model_entry(item):
     state = str(sh.get("status") or sh.get("state") or item.get("state") or "available")
     vision = bool(sh.get("vision") if "vision" in sh else item.get("vision", False))
     pinned = bool(sh.get("pinned") if "pinned" in sh else item.get("pinned", False))
-    return {"id": mid, "name": name, "state": state, "vision": vision, "pinned": pinned}
+    out = {"id": mid, "name": name, "state": state, "vision": vision, "pinned": pinned}
+    if sh.get("provider"):   # a model at a provider (providers.json): the proxy adds the key; its work leaves this computer
+        out["remote"] = True
+        out["provider_id"] = str(sh["provider"])
+    return out
+
+
+def _offered(models, admin):
+    """models without the provider ones this account may not use (a provider whose access is "admins")."""
+    if admin:
+        return models
+    store = providers.default()
+    return [m for m in models if not m.get("provider_id") or store.access(m["provider_id"]) == "everyone"]
 
 
 def available_models(cfg=None, force=False):
@@ -586,13 +599,53 @@ def _claude_cfg():
     return c if isinstance(c, dict) else {}
 
 
-def _claude_models():
+def _claude_models(admin=True):
     cc = _claude_cfg()
     if isinstance(cc.get("models"), list) and cc["models"]:
         return [str(m) for m in cc["models"] if isinstance(m, str) and m.strip()]
     if cc.get("provider") == "anthropic" or cc.get("api_key") or cc.get("oauth_token"):
         return ["sonnet", "opus", "haiku"]
-    return [code_models(_cfg)["normal"]]
+    # Through Shiel's proxy Claude Code also gets the Anthropic models an admin enabled in Admin > Providers
+    # (the proxy serves them /v1/messages with the key); other providers have no Messages API.
+    store = providers.default()
+    extra = [] if not admin and store.access("anthropic") != "everyone" else [
+        r["id"] for r in store.models() if r["provider"] == "anthropic"]
+    return [code_models(_cfg)["normal"]] + extra
+
+
+def _picker_models(admin):
+    """Code's model menu for agents that reach any model through Shiel's proxy: the proxy's models (local
+    ones and the provider models this account may use), without LoRA names such as "...-unfiltered" (the
+    Unfiltered switch picks those) or the broker's routing aliases ("shiel:default", "shiel:fast"...)."""
+    unf = code_models(_cfg)["unfiltered"]
+    return [m for m in _offered(available_models(), admin)
+            if m["id"] != unf and not m["id"].endswith("-unfiltered") and not m["id"].startswith("shiel:")]
+
+
+def _agent_models(name, admin):
+    """{"models": [ids]} for an agent's model menu in /api/code/status ({"models": None}: no menu); the page
+    names them from the same /api/config list as Chat's model menu. Shiel Code takes any proxy model; Claude Code
+    takes local models and Anthropic's (the proxy has no Messages API for other providers), or its own list
+    when webui.json "claude" sets one; Qwen Code and ACP agents only know the models in their own settings."""
+    try:
+        listed = _picker_models(admin) if name in ("native", "claude") else []
+    except Exception:  # noqa: BLE001  the model list is a nicety: never fail the status for it
+        listed = []
+    if name == "native":
+        ids = [m["id"] for m in listed]
+        if code_models(_cfg)["normal"] not in ids:
+            ids.insert(0, code_models(_cfg)["normal"])
+    elif name == "claude":
+        own = _claude_models(admin)
+        cc = _claude_cfg()
+        if (isinstance(cc.get("models"), list) and cc["models"]) or cc.get("provider") == "anthropic" \
+                or cc.get("api_key") or cc.get("oauth_token"):
+            return {"models": own}
+        ids = list(dict.fromkeys(own + [m["id"] for m in listed
+                                        if not m.get("remote") or m.get("provider_id") == "anthropic"]))
+    else:
+        return {"models": None}
+    return {"models": ids}
 
 
 def _claude_credentials(owner):
@@ -1533,7 +1586,7 @@ def handle(h, method, path, query, email, owner, read_json):
         if method == "GET" and sub == "status":
             return _status(h, admin, ceiling_for(email), agents_for(email, admin), owner) or True
         if method == "GET" and sub == "models":
-            return h._json(200, {"default": code_models(_cfg)["normal"], "models": available_models(),
+            return h._json(200, {"default": code_models(_cfg)["normal"], "models": _offered(available_models(), admin),
                                  "aliases": code_models(_cfg)}) or True
         if method == "GET" and sub == "branches":
             p = _project_arg(q1("project"), admin, owner)
@@ -1902,7 +1955,7 @@ def _status(h, admin=True, max_mode="full", mine=None, owner=None):
                               "capabilities": a.capabilities, "protected": n in acp and box.active,
                               # support tier (L0.8): Shiel Code and Claude Code are supported, the rest experimental
                               "support": "supported" if n in SUPPORTED_AGENTS else "experimental",
-                              "models": _claude_models() if n == "claude" else None,
+                              **_agent_models(n, admin),
                               "commands": a.slash_commands(owner) if hasattr(a, "slash_commands") else None}
                              for n, a in hub().agents.items() if n in mine],
                   "projects": projs, "people": people if any(x["manage"] for x in projs) or admin else [],

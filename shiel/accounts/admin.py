@@ -15,6 +15,9 @@ Everyone else gets 404, so other accounts don't learn the dashboard exists.
   DELETE /api/admin/accounts/:email  clear an account's configured roles & revoke its API key
   POST /api/admin/accounts/:email/revoke-api-key   revoke an account's personal API key
   PUT /api/admin/policy              update wildcard Code/API access policies
+  GET|POST /api/admin/providers, GET /api/admin/providers/:id/models, POST|DELETE /api/admin/providers/:id
+                                     API keys for OpenAI, Anthropic, Google, OpenRouter or any OpenAI-compatible
+                                     service (shiel/runtime/providers.py has the shapes; keys are never returned)
 """
 import csv
 import io
@@ -30,6 +33,7 @@ from shiel.accounts import api_keys
 from shiel.accounts import auth
 from shiel.ops import sysstats
 from shiel.ops import telemetry
+from shiel.runtime import providers
 
 # Requests that change something become activity entries: (method, route pattern, kind).
 # Replies, uploads and queued images are recorded where they happen, with more detail.
@@ -363,6 +367,80 @@ def _apply_account_roles(ctx, actor_email, target_email, patch, *, require_role_
     return next((u for u in snap["users"] if u["email"] == target), {"email": target, **changes})
 
 
+def _handle_providers(h, method, sub, email, ctx):
+    """/api/admin/providers*: connect, list, edit and remove model providers. Returns True if matched."""
+    m = re.match(r"^providers(?:/([a-z0-9][a-z0-9-]*)(/models)?)?$", sub)
+    if not m:
+        return False
+    pid, models_tail = m.group(1), bool(m.group(2))
+    store = ctx.get("providers") or providers.default()
+    http = ctx.get("provider_http")
+    actor = auth.normalize_email(email) or email
+
+    def refuse():
+        h._json(405, {"error": "Method not allowed."})
+        return True
+
+    try:
+        if pid is None:
+            if method == "GET":
+                h._json(200, store.listing())
+                return True
+            if method != "POST":
+                return refuse()
+            body = h._json_body(8192)
+            if body is None or not isinstance(body, dict):
+                if body is not None:
+                    h._json(400, {"error": "Expected an object."})
+                return True
+            prov, available = store.connect(body.get("preset"), body.get("key"), body.get("base_url"),
+                                            body.get("label"), http=http)
+            ctx["tele"].activity(actor, "admin.provider_connect", {"target": prov["label"]})
+            h._json(200, {"provider": prov, "available": available,
+                          "names": {n: providers.display_name(n) for n in available}})
+            return True
+        entry = store.get(pid)
+        if entry is None:
+            h._json(404, {"error": "Unknown provider."})
+            return True
+        if models_tail:
+            if method != "GET":
+                return refuse()
+            available = store.available(pid, http=http) or []
+            enabled = providers.public(pid, entry)["models"]
+            h._json(200, {"available": available, "models": enabled,
+                          "names": {n: providers.display_name(n) for n in dict.fromkeys(available + enabled)}})
+            return True
+        if method == "POST":
+            body = h._json_body(65536)
+            if body is None or not isinstance(body, dict):
+                if body is not None:
+                    h._json(400, {"error": "Expected an object."})
+                return True
+            prov = store.update(pid, models=body.get("models"), access=body.get("access"), label=body.get("label"))
+            if prov is None:
+                h._json(404, {"error": "Unknown provider."})
+                return True
+            ctx["tele"].activity(actor, "admin.provider_update", {"target": prov["label"]})
+            h._json(200, dict(prov, provider=prov))   # the provider itself, also under "provider" like the connect reply
+            return True
+        if method == "DELETE":
+            label = store.remove(pid)
+            if label is None:
+                h._json(404, {"error": "Unknown provider."})
+                return True
+            ctx["tele"].activity(actor, "admin.provider_remove", {"target": label})
+            h._json(200, {"ok": True})
+            return True
+        return refuse()
+    except providers.ProviderError as e:
+        h._json(400, {"error": str(e)})
+        return True
+    except OSError:
+        h._json(500, {"error": "Shiel couldn't save the providers file. Check that its folder is writable."})
+        return True
+
+
 def _handle_user_mgmt(h, method, sub, email, ctx, now):
     """Handle /api/admin/accounts* and /api/admin/policy routes. Returns True if matched."""
     mode = auth.auth_mode(ctx["cfg"])
@@ -543,6 +621,8 @@ def handle(h, method, path, q, email, ctx):
     tele.flush(1)
     now = time.time()
     sub = path[len("/api/admin/"):]
+    if _handle_providers(h, method, sub, email, ctx):
+        return True
     if _handle_user_mgmt(h, method, sub, email, ctx, now):
         return True
     if method != "GET":

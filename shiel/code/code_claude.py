@@ -49,6 +49,7 @@ from shiel.code import code_policy
 from shiel.code import code_sandbox
 from shiel.code import code_subagents
 from shiel.code import code_web
+from shiel.runtime import providers
 import hostos
 from shiel.code.code_agents import AgentDown
 
@@ -88,8 +89,11 @@ def _search_path():
     return os.pathsep.join(dict.fromkeys(d for d in dirs if d))
 
 
-def _is_local(creds):
-    """True when the model is ours (Shiel's proxy, or a server on this computer), so nobody is billed for it."""
+def _is_local(creds, model=None):
+    """True when the model is ours (Shiel's proxy, or a server on this computer), so nobody is billed for it.
+    A model served through the proxy from a provider (Admin > Providers, e.g. "anthropic/claude-...") is not."""
+    if model and providers.provider_of(str(model)):
+        return False
     if creds.get("provider") == "proxy":
         return True
     host = urllib.parse.urlsplit(str(creds.get("anthropic_url") or "")).hostname or ""
@@ -329,6 +333,7 @@ class _Sess:
         self.call_usage = False
         self.ctx_prompt = self.ctx_used = 0   # the main conversation's last request, not the session's total
         self.ctx_model = None
+        self.local_base = False  # the launch's credentials alone say it's local (a provider model on top makes `local` False)
         self.local = False       # a local model: Claude Code's price estimate means nothing
         self.model = meta.get("model")
         self.effort = meta.get("effort") or "xhigh"
@@ -556,7 +561,8 @@ class ClaudeAdapter:
         creds = self.credentials(owner) if self.credentials else {}
         if not (creds.get("api_key") or creds.get("auth_token") or creds.get("oauth_token") or creds.get("use_oauth")):
             raise RuntimeError("Shiel couldn't get a model key for your account. Ask an admin to check Settings, Coding agents.")
-        s.local = _is_local(creds)
+        s.local_base = _is_local(creds)
+        s.local = _is_local(creds, s.model or creds.get("model"))
         box = self.sandbox
         if not s.sandbox_on and box.settings["mode"] == "on":
             box = copy.copy(box)
@@ -916,6 +922,7 @@ class ClaudeAdapter:
             return
         s.model = model
         s.meta["model"] = model
+        s.local = s.local_base and not providers.provider_of(str(model or ""))
         self.journal.update(sid, model=model)
         if s.proc and s.proc.alive:
             s.proc.control({"subtype": "set_model", "model": model}, timeout=15)

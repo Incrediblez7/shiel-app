@@ -25,6 +25,13 @@ adapt_chat(doc) for an "openai" server (a new dict; the input is never changed):
   - a streaming request asks for usage in its last chunk (stream_options.include_usage), so token
     counts work without llama-server's "timings".
 
+adapt_remote(doc, provider) for a model at a provider (shiel/runtime/providers.py), which refuses unknown
+fields: only OpenAI chat-completions parameters stay (REMOTE_FIELDS, plus a few OpenRouter ones); the rest
+(lora, cache_prompt, chat_template_kwargs, top_k, min_p, samplers, reasoning_budget_tokens...) is dropped,
+reasoning_effort "off" / "none" is dropped, a streaming request asks for usage, and for "openai"
+max_tokens becomes max_completion_tokens (and gpt-5 / o-series models lose temperature and top_p, which
+they refuse).
+
 wants_lora(doc): the request turns a LoRA adapter on (a "lora" entry with a scale above 0). An "openai"
 server can't apply one per request, so callers refuse it rather than answer with the base model.
 
@@ -37,6 +44,7 @@ Standard library only.
 import copy
 import http.client
 import json
+import re
 import threading
 import time
 import urllib.parse
@@ -153,6 +161,45 @@ def adapt_chat(doc):
         so = dict(so) if isinstance(so, dict) else {}
         so.setdefault("include_usage", True)
         out["stream_options"] = so
+    return out
+
+
+REMOTE_FIELDS = frozenset((
+    "model", "messages", "stream", "stream_options", "max_tokens", "max_completion_tokens", "temperature", "top_p",
+    "n", "stop", "seed", "frequency_penalty", "presence_penalty", "logit_bias", "logprobs", "top_logprobs",
+    "tools", "tool_choice", "parallel_tool_calls", "functions", "function_call", "response_format",
+    "reasoning_effort", "verbosity", "service_tier", "store", "metadata", "modalities", "audio", "prediction",
+    "user", "web_search_options", "prompt_cache_key", "safety_identifier",
+))
+REMOTE_EXTRA = {"openrouter": frozenset(("reasoning", "include_reasoning", "provider", "transforms", "models",
+                                         "route", "usage"))}
+_FIXED_SAMPLING = re.compile(r"^(o\d|gpt-5)", re.I)
+
+
+def adapt_remote(doc, provider=""):
+    """doc translated for a provider's chat-completions endpoint (see the module docstring). Not a dict: returned as is."""
+    if not isinstance(doc, dict):
+        return doc
+    allowed = REMOTE_FIELDS | REMOTE_EXTRA.get(provider, frozenset())
+    out = {k: v for k, v in doc.items() if k in allowed}
+    effort = out.get("reasoning_effort")
+    if effort is None or (isinstance(effort, str) and effort.strip().lower() in OFF_LEVELS):
+        out.pop("reasoning_effort", None)
+    if isinstance(out.get("messages"), list):
+        out["messages"] = [({k: v for k, v in m.items() if k != "reasoning_content"} if isinstance(m, dict)
+                            and "reasoning_content" in m else m) for m in out["messages"]]
+    if out.get("stream") is True:
+        so = out.get("stream_options")
+        so = dict(so) if isinstance(so, dict) else {}
+        so.setdefault("include_usage", True)
+        out["stream_options"] = so
+    if provider == "openai":
+        if "max_tokens" in out:
+            mt = out.pop("max_tokens")
+            out.setdefault("max_completion_tokens", mt)
+        if _FIXED_SAMPLING.match(str(out.get("model") or "")):
+            out.pop("temperature", None)
+            out.pop("top_p", None)
     return out
 
 

@@ -266,6 +266,7 @@
       heading: "Model",
       options: [],
       value: "",
+      search: window.appShell.modelSearch || 6,   // the same search field as Chat's model menu
       onSelect: (v) => setPrefs({ model: v }),
     });
     // phones: Branch, Agent, Thinking, Model and Unfiltered fold into this one pill, which opens a sheet listing them
@@ -813,7 +814,9 @@
     const models = curAgent?.models || [];
     els.modelPill.hidden = !(caps?.models && models.length > 1);
     if (!els.modelPill.hidden) {
-      els.modelMenu.setOptions(models.map((m) => ({ value: m, label: m })));
+      // the same rows as Chat's model menu (names, load state, where a provider's model goes)
+      els.modelMenu.setOptions(window.appShell.modelOptions ? window.appShell.modelOptions(models)
+        : models.map((m) => ({ value: m, label: m })));
       els.modelMenu.setValue(p.model && models.includes(p.model) ? p.model : models[0]);
     }
     const supportsUnf = caps ? (caps.models && caps.unfiltered !== false) : true;

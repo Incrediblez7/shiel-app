@@ -10,7 +10,8 @@
 // Each line says "Stays here", "Goes outside" or "Unknown". Unknown is shown when the page can't tell.
 //
 // Where the facts come from (all already in the page; nothing new on the server):
-//   model      GET /api/models (the model's engine; "external" is another server Shiel can't place) and the open
+//   model      GET /api/models (the model's engine; "external" is another server Shiel can't place; `remote` marks
+//              a connected provider's model, which goes outside and names `provider`) and the open
 //              chat's model from the cached chat (app.js), else the account's default
 //   web search the Search switch (Api.settings.defaults.web)
 //   connectors Connectors.data.servers that are switched on; each one runs on this computer (a local program),
@@ -111,6 +112,9 @@
     const want = [own, settings()?.defaults?.model, models.default];
     const m = want.map((w) => models.models.find((x) => x.id === w)).find(Boolean) || models.models[0];
     if (!m) return { key: "model", label: "Model", value: "Unknown", state: "unknown", note: "" };
+    // a model from a connected provider (Admin > System > Providers) is another company's server, by name
+    if (m.remote) return { key: "model", label: "Model", value: m.provider || "Its provider", state: "outside",
+      note: `${m.name || m.id}: your messages are sent to ${m.provider || "the provider"}` };
     if (m.engine === "external") return { key: "model", label: "Model", value: "Another server", state: "unknown", note: "Shiel can't tell if it runs on this computer" };
     return { key: "model", label: "Model", value: thisMachine(), state: "here", note: m.name || "" };
   }

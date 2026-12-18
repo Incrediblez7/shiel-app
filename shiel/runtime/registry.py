@@ -27,6 +27,7 @@ import hostos  # noqa: E402
 import hwprobe  # noqa: E402
 import setup_plan  # noqa: E402
 from shiel.runtime import memctl  # noqa: E402
+from shiel.runtime import providers  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +78,14 @@ class ModelSpec:
     upstream_url: str = ""
     api_key: str = ""
     pack_meta: dict = field(default_factory=dict)
+    provider: str = ""        # a provider model (shiel/runtime/providers.py): the provider's id; never read from models.json
+    served_model: str = ""    # the name that provider expects (the proxy sends it instead of `id`)
     warnings: list = field(default_factory=list, repr=False, compare=False)
+
+    @property
+    def remote(self):
+        """True for a model that runs at a provider (conversations leave this computer)."""
+        return bool(self.provider)
 
     def __post_init__(self):
         self.id = str(self.id or "").strip()
@@ -152,6 +160,12 @@ class ModelSpec:
             d.pop("chat_template")
         if not d.get("kv_type"):
             d.pop("kv_type", None)
+        if not d.get("provider"):
+            d.pop("provider", None)
+            d.pop("served_model", None)
+        else:
+            d["remote"] = True
+            d.pop("api_key", None)   # a provider's key never leaves providers.json
         return d
 
     @classmethod
@@ -597,8 +611,10 @@ class RegistryStore:
         webui_path=None,
         api_proxy_path=None,
         catalog_path=None,
+        providers_path=None,
     ):
         self.config_path = config_path or MODELS_CONFIG_PATH
+        self.providers = providers.ProviderFile(providers_path or providers.PATH)
         self.stack_path = stack_path or hostos.config_path("stack.json")
         self.webui_path = webui_path or hostos.config_path("webui.json")
         self.api_proxy_path = api_proxy_path or hostos.config_path("api-proxy.json")
@@ -618,14 +634,30 @@ class RegistryStore:
             return list(self._warnings)
 
     def _current_sig(self):
+        psig = ("providers", self.providers.stamp())
         if os.path.exists(self.config_path):
-            return ("models", _stat_sig(self.config_path))
+            return ("models", _stat_sig(self.config_path), psig)
         return (
             "fallback",
             _stat_sig(self.stack_path),
             _stat_sig(self.webui_path),
             _stat_sig(self.api_proxy_path),
+            psig,
         )
+
+    def _merge_providers(self, models):
+        """Add the enabled models of connected providers (providers.json) after models.json's own; an id that
+        models.json already defines keeps the models.json entry."""
+        for row in self.providers.models():
+            if row["id"] in models:
+                continue
+            spec = ModelSpec(
+                id=row["id"], name=row["name"], engine="external", ctx=row["ctx"], parallel=8,
+                upstream_url=row["upstream_url"], api_key=row["api_key"],
+                provider=row["provider"], served_model=row["served_model"],
+            )
+            estimate_model_memory(spec)
+            models[spec.id] = spec
 
     def _load_catalog(self):
         if self.catalog_path:
@@ -776,6 +808,7 @@ class RegistryStore:
                 models, aliases, policy, warnings = self._parse_models_payload(data, cat)
             else:
                 models, aliases, policy, warnings = self._synthesize_fallback(cat)
+            self._merge_providers(models)
             self._models = models
             self._aliases = aliases
             self._policy = policy
@@ -787,14 +820,24 @@ class RegistryStore:
     def save(self, data=None):
         """Atomically persist registry configuration to `models.json` and reload."""
         with self._lock:
+            from_providers = {mid for mid, spec in self._models.items() if spec.provider}
             if data is None:
                 payload = {
-                    "models": {mid: spec.to_dict() for mid, spec in self._models.items()},
+                    "models": {mid: spec.to_dict() for mid, spec in self._models.items() if not spec.provider},
                     "aliases": dict(self._aliases),
                     "policy": dict(self._policy),
                 }
             else:
                 payload = dict(data)
+                # Provider models live in providers.json: a page that sends the list it was given must not
+                # copy them (and their ids) into models.json, where they would shadow the provider's entry.
+                raw = payload.get("models")
+                if isinstance(raw, dict):
+                    payload["models"] = {k: v for k, v in raw.items() if k not in from_providers
+                                         and not (isinstance(v, dict) and v.get("provider"))}
+                elif isinstance(raw, list):
+                    payload["models"] = [m for m in raw if not (isinstance(m, dict) and (
+                        m.get("provider") or str(m.get("id") or m.get("name") or "") in from_providers))]
             parent = os.path.dirname(os.path.abspath(self.config_path))
             os.makedirs(parent, exist_ok=True)
             fd, tmp_path = tempfile.mkstemp(prefix=".models-", suffix=".json", dir=parent)
@@ -1012,6 +1055,9 @@ class RegistryStore:
                     "est_total_gb": spec.est_total_gb,
                     "status": st if st is not None else "configured",
                 }
+                if spec.provider:
+                    meta["remote"] = True
+                    meta["provider"] = spec.provider
                 if alias_for:
                     meta["alias_for"] = alias_for
                 return meta

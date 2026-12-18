@@ -89,6 +89,8 @@ from shiel.code import code_web  # noqa: E402  (built-in web search MCP server f
 from shiel.guard import proxy as guard_proxy  # noqa: E402  (context guard)
 from shiel.runtime import call_salvage  # noqa: E402  (Phi-4-mini: tool calls written as text)
 from shiel.runtime import compat  # noqa: E402  (non-llama model servers: request translation)
+from shiel.runtime import providers  # noqa: E402  (API keys for OpenAI, Anthropic... models: access rules)
+from shiel.runtime import tracing  # noqa: E402  (opt-in trace recorder, SHIEL_TRACE_DIR)
 from shiel.runtime import (  # noqa: E402  (multi-model broker & registry)
     BrokerError,
     LeaseTimeoutError,
@@ -367,10 +369,33 @@ def _open_http_connection(url, timeout=10):
     return conn, base_path
 
 
+_ADMINS = {"stamp": None, "emails": frozenset()}
+_ADMINS_LOCK = threading.Lock()
+PROVIDER_HEADERS = ("content-type", "accept", "anthropic-version", "anthropic-beta")   # all that reaches a provider
+
+
+def account_is_admin(email):
+    """Whether an account key's owner is listed in webui.json's "admins". The proxy can't see the role
+    database of built-in sign-in, so an admin who has only a role there counts as a plain account."""
+    path = hostos.config_path("webui.json")
+    with _ADMINS_LOCK:
+        stamp = _stat_sig(path)
+        if stamp != _ADMINS["stamp"]:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    raw = (json.load(f) or {}).get("admins")
+            except (OSError, ValueError, AttributeError):
+                raw = None
+            _ADMINS.update(stamp=stamp, emails=frozenset(a.strip().lower() for a in raw or [] if isinstance(a, str)))
+        return str(email or "").strip().lower() in _ADMINS["emails"]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "shiel-api-proxy"
     sys_version = ""
+    _trace = None    # tracing.Trace of the request being served (SHIEL_TRACE_DIR), else None
+    _status = None   # status line last sent, for the trace
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
@@ -382,7 +407,17 @@ class Handler(BaseHTTPRequestHandler):
             pass  # the client (cloudflared) dropped an idle keep-alive connection
 
     def do_GET(self):
-        self._proxy()
+        self._trace = None
+        self._status = None
+        try:
+            self._proxy()
+        finally:
+            if self._trace is not None:
+                tracing.finish(self._trace, self._status)
+
+    def send_response(self, code, message=None):
+        self._status = code
+        super().send_response(code, message)
 
     do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_GET
 
@@ -390,6 +425,7 @@ class Handler(BaseHTTPRequestHandler):
         err = ({"type": "error", "error": {"type": kind, "message": message}} if anthropic
                else {"error": {"message": message, "code": status}})
         data = json.dumps(err).encode()
+        tracing.error(self._trace, message)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -399,6 +435,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_response(self, status, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        if status >= 400 and self._trace is not None:
+            e = obj.get("error") if isinstance(obj, dict) else None
+            tracing.error(self._trace, e.get("message") if isinstance(e, dict) else e)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -417,6 +456,13 @@ class Handler(BaseHTTPRequestHandler):
         if compat.wants_lora(doc):
             return doc, compat.LORA_UNSUPPORTED.format(model=doc.get("model") or "this model")
         return (compat.adapt_chat(doc), None) if path in CHAT_PATHS else (doc, None)
+
+    def _provider_hidden(self, spec):
+        """True when this request's account may not use a provider model: an account key (not the master key,
+        not an admin listed in webui.json) and a provider whose access is "admins"."""
+        if not getattr(spec, "provider", "") or not self._account or account_is_admin(self._account):
+            return False
+        return providers.default().access(spec.provider) != "everyone"
 
     @staticmethod
     def _messages_missing(path, endpoint, status):
@@ -504,6 +550,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._meter["model"] = doc["model"][:100]
             if anthropic and sanitize_anthropic(doc):
                 body = json.dumps(doc, ensure_ascii=False).encode()
+            if tracing.DIR and self.command == "POST" and (path in CHAT_PATHS or path == "/v1/messages"):
+                self._trace = tracing.start(path, doc, self.headers, anthropic)
 
         if broker is not None:
             return self._proxy_with_broker(path, body, doc, cfg, key, master, broker, anthropic)
@@ -520,11 +568,13 @@ class Handler(BaseHTTPRequestHandler):
                 if gp.error:
                     return self._json_response(*gp.error)
                 new, ofilter = gp.doc, gp.filter
+                tracing.guard(self._trace, gp)
             new, err = self._engine_adapt(path, new, cfg["upstream"], master if self._account else (key or master))
             if err:
                 return self._error(400, err, anthropic=anthropic)
             if new is not doc:
                 body = json.dumps(new, ensure_ascii=False).encode()
+            tracing.upstream(self._trace, new, ofilter)
             if ghost is not None:
                 self._ctx_size = ghost.context_size(path, cfg, cfg["upstream"], master if self._account else (key or master))
 
@@ -705,6 +755,8 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             seen_eps.add(ep)
             spec = broker.registry.get_model(m.get("model_id"))
+            if spec is not None and spec.provider:
+                continue   # a provider's own model list is not Shiel's: the admin chose which of its models to offer
             ep_key = (spec.api_key if spec and spec.api_key else master)
             try:
                 conn, base_path = _open_http_connection(ep, timeout=2)
@@ -735,9 +787,14 @@ class Handler(BaseHTTPRequestHandler):
                 continue
 
         add_aliases(listing, cfg.get("models") or {})
+        if self._account:   # an account sees only the provider models it may use
+            listing["data"] = [it for it in listing["data"] if not (
+                isinstance(it, dict) and isinstance(it.get("shiel"), dict) and it["shiel"].get("provider")
+                and self._provider_hidden(broker.registry.get_model(it.get("id")) or broker.registry.resolve(it.get("id"))[0]))]
         return self._json_response(200, listing)
 
     def _write_sse_error_and_close(self, message, code=503, anthropic=False):
+        tracing.error(self._trace, message)
         if anthropic:   # Anthropic's own stream error event, so clients like Claude Code read the message
             kind = "invalid_request_error" if code in (400, 413) else "overloaded_error" if code == 503 else "api_error"
             payload = ("event: error\ndata: " + json.dumps({"type": "error", "error": {"type": kind, "message": message}},
@@ -760,6 +817,8 @@ class Handler(BaseHTTPRequestHandler):
 
         requested_model = new_doc.get("model") if isinstance(new_doc.get("model"), str) else ""
         spec_pre, lora_pre, resolved_pre = broker.registry.resolve(requested_model)
+        if spec_pre is not None and self._provider_hidden(spec_pre):
+            return self._error(403, "This model is for admins only.", anthropic=anthropic, kind="permission_error")
         if mode == "refuse" and "lora" not in new_doc and lora_pre:
             if any(isinstance(a, dict) and a.get("scale") for a in lora_pre):
                 return self._error(
@@ -790,10 +849,12 @@ class Handler(BaseHTTPRequestHandler):
                     if gp.error:
                         return self._json_response(*gp.error)
                     new_doc, ofilter = gp.doc, gp.filter
+                    tracing.guard(self._trace, gp)
                     self._ctx_size = ghost.context_size(path, cfg, cfg["upstream"], master)
                 new_doc, err = self._engine_adapt(path, new_doc, cfg["upstream"], master)
                 if err:
                     return self._error(400, err, anthropic=anthropic)
+                tracing.upstream(self._trace, new_doc, ofilter)
                 fwd_body = json.dumps(new_doc, ensure_ascii=False).encode("utf-8")
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_REQUEST}
                 if ofilter is not None:
@@ -903,22 +964,27 @@ class Handler(BaseHTTPRequestHandler):
         try:
             endpoint = lease.endpoint_url or cfg["upstream"]
             engine = str(getattr(lease.spec, "engine", "") or "")
-            compat.CACHE.note(endpoint, engine)   # llama / Strata / Basalt / Radiance: sent as they are
+            remote = str(getattr(lease.spec, "provider", "") or "")   # a model at a provider: its key is added below
+            tracing.route(self._trace, remote)
+            if not remote:
+                compat.CACHE.note(endpoint, engine)   # llama / Strata / Basalt / Radiance: sent as they are
             fwd_doc = dict(new_doc)
             if not preserve_client_model and lease.resolved_model:
-                fwd_doc["model"] = lease.resolved_model
-            if mode == "send" and "lora" not in doc and "lora" not in fwd_doc:
+                fwd_doc["model"] = (getattr(lease.spec, "served_model", "") if remote else "") or lease.resolved_model
+            if mode == "send" and not remote and "lora" not in doc and "lora" not in fwd_doc:
                 if lease.lora is not None:
                     fwd_doc["lora"] = lease.lora
                 elif isinstance(getattr(lease.spec, "lora", None), dict) and lease.spec.lora.get("default_lora") is not None:
                     fwd_doc["lora"] = lease.spec.lora["default_lora"]
-            if mode == "send" and "lora" in fwd_doc and callable(getattr(broker, "route_lora", None)):
+            if mode == "send" and not remote and "lora" in fwd_doc and callable(getattr(broker, "route_lora", None)):
                 # Adapter id 0 means "the Unfiltered adapter": point it at the one picked in Admin.
                 fwd_doc["lora"] = broker.route_lora(lease, fwd_doc["lora"])
             # The guard sees the request as it will be sent (resolved model, LoRA), so a summary it asks
             # for reuses this request's cached prefix.
             ofilter = None
-            ghost = getattr(self.server, "guard", None)
+            ghost = None if remote else getattr(self.server, "guard", None)   # tuned for small local models
+            if remote and path in CHAT_PATHS:
+                self._ctx_size = int(getattr(lease.spec, "ctx", 0) or 0)
             if ghost is not None:
                 self._ctx_size = ghost.context_size(path, cfg, lease.endpoint_url or cfg["upstream"],
                                                     lease.api_key or master)
@@ -957,7 +1023,16 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     return self._json_response(status, err_body)
                 fwd_doc, ofilter = gp.doc, gp.filter
-            if engine == "external":
+                tracing.guard(self._trace, gp)
+            if remote:
+                if path.startswith("/v1/messages") and remote != "anthropic":
+                    if sse_started:
+                        self._write_sse_error_and_close(compat.MESSAGES_UNSUPPORTED, 404, anthropic)
+                        return
+                    return self._json_response(*compat.anthropic_error(compat.MESSAGES_UNSUPPORTED))
+                if path in CHAT_PATHS:
+                    fwd_doc = compat.adapt_remote(fwd_doc, remote)
+            elif engine == "external":
                 fwd_doc, err = self._engine_adapt(path, fwd_doc, endpoint, lease.api_key or master)
                 if err:
                     if sse_started:
@@ -966,6 +1041,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(400, err, anthropic=anthropic)
             # Phi-4-mini often writes a call as a bare JSON array instead of <|tool_call|>[...]: make it a call.
             ofilter = call_salvage.chain(ofilter, call_salvage.for_request(lease.spec, path, fwd_doc))
+            tracing.upstream(self._trace, fwd_doc, ofilter)
             fwd_body = json.dumps(fwd_doc, ensure_ascii=False).encode("utf-8")
 
             headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_REQUEST}
@@ -973,7 +1049,19 @@ class Handler(BaseHTTPRequestHandler):
             if ghost is not None:
                 headers = {k: v for k, v in headers.items() if k.lower() != "x-shiel-guard"}
                 headers["X-Shiel-Guard"] = "off"   # already guarded: a second Shiel proxy upstream leaves it
-            if self._account:
+            req_path = self.path
+            if remote:
+                # Only what the provider needs: no account tokens, Shiel headers or cookies leave this computer.
+                headers = {k: v for k, v in headers.items() if k.lower() in PROVIDER_HEADERS}
+                headers["Authorization"] = f"Bearer {lease.api_key}"
+                headers["User-Agent"] = "shiel"
+                if remote == "anthropic":
+                    headers["x-api-key"] = lease.api_key
+                    if not any(k.lower() == "anthropic-version" for k in headers):
+                        headers["anthropic-version"] = providers.ANTHROPIC_VERSION
+                if req_path.startswith("/v1/"):
+                    req_path = req_path[3:]   # the provider's base URL already ends in its version
+            elif self._account:
                 headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "x-api-key")}
                 up_key = lease.api_key or master
                 if up_key:
@@ -984,7 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
             headers["Content-Length"] = str(len(fwd_body))
 
             conn, base_path = _open_http_connection(endpoint, timeout=10)
-            target_path = (base_path + self.path) if base_path else self.path
+            target_path = (base_path + req_path) if base_path else req_path
             stop_watch = lambda: False  # noqa: E731
             try:
                 conn.connect()
@@ -1125,7 +1213,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "Expected JSON object.")
             payload = dict(doc)
             if "models" not in payload:
-                payload["models"] = {s.id: s.to_dict() for s in broker.registry.list_models()}
+                payload["models"] = {s.id: s.to_dict() for s in broker.registry.list_models() if not s.provider}
             if "aliases" not in payload:
                 payload["aliases"] = broker.registry.aliases()
             if "policy" not in payload:
@@ -1292,6 +1380,8 @@ class Handler(BaseHTTPRequestHandler):
     # -- token usage
     def _watch(self, chunk, done=False):
         """Feeds the reply through, keeping the token counts it reports (a JSON reply, or SSE lines)."""
+        if self._trace is not None:
+            tracing.feed(self._trace, chunk, done)
         m = self._meter
         if not m:
             return

@@ -1633,7 +1633,7 @@
           const name = m.name || id || "—";
           const wrap = el("span", "cell-text");
           wrap.append(el("span", "primary", name));
-          const sub = [id && id !== name ? id : "", id && id === rt.default ? "default" : "", m.pinned ? "pinned" : "", m.last_error || ""].filter(Boolean).join(" · ");
+          const sub = [id && id !== name ? id : "", id && id === rt.default ? "default" : "", m.pinned ? "pinned" : "", m.remote ? "goes outside" : "", m.last_error || ""].filter(Boolean).join(" · ");
           if (sub) wrap.append(el("span", "secondary", sub));
           return wrap;
         },
@@ -1658,6 +1658,8 @@
           loadBtn.disabled = !id || st === "loaded" || st === "loading";
           sleepBtn.disabled = !id || st === "sleeping" || st === "unloaded" || st === "unloading";
           unloadBtn.disabled = !id || st === "unloaded" || st === "unloading";
+          // a provider's model has nothing to load, sleep or unload on this computer
+          if (m.remote) loadBtn.disabled = sleepBtn.disabled = unloadBtn.disabled = true;
           const btns = [loadBtn, sleepBtn, unloadBtn, defaultBtn];
           loadBtn.addEventListener("click", () => runtimeAction("load", id, btns));
           sleepBtn.addEventListener("click", () => runtimeAction("sleep", id, btns));
@@ -1686,6 +1688,289 @@
       paintModelStatus(null, 0);
     }
   }
+
+  // ------------------------------------------------------------ providers
+  // Admin > System > Providers: connect an API key (OpenAI, Anthropic, ...), choose which of its models to offer
+  // and who may use them. Routes: GET/POST /api/admin/providers, GET /api/admin/providers/<id>/models,
+  // POST/DELETE /api/admin/providers/<id>. Keys never come back from the server; only a hint ("…abcd").
+  const PROV_HINT = "Use models from OpenAI, Anthropic and others with an API key";
+  const prov = { list: [], presets: [] };
+
+  function provHint(text, error) {
+    const h = $("providersHint");
+    if (!h) return;
+    h.textContent = text || PROV_HINT;
+    h.classList.toggle("bad", !!error);
+  }
+
+  function provForm() { return $("providerForm"); }
+  /** Show `node` as the one open form; it springs in the first time and swaps at once after that. */
+  function provShow(node) {
+    const box = provForm();
+    const wasHidden = box.hidden;
+    box.replaceChildren(node);
+    box.hidden = false;
+    $("providerAdd").disabled = true;
+    if (wasHidden) Anim.enter(box, "item");
+    const first = node.querySelector("input:not([type=checkbox]), select");
+    if (first && !matchMedia("(pointer: coarse)").matches) first.focus({ preventScroll: true });
+  }
+  function provClose() {
+    const box = provForm();
+    $("providerAdd").disabled = false;
+    if (box.hidden) return;
+    Anim.leave(box, "item", { then: () => { box.hidden = true; box.replaceChildren(); } });
+  }
+
+  function provField(label, control, hint) {
+    const f = el("label", "field");
+    f.append(el("span", "field-label", label), control);
+    if (hint) f.append(el("span", "field-hint", hint));
+    return f;
+  }
+  function provInput(type, placeholder) {
+    const i = el("input", "input");
+    i.type = type; i.placeholder = placeholder || "";
+    i.autocomplete = type === "password" ? "new-password" : "off";
+    i.autocapitalize = "off"; i.spellcheck = false;
+    if (type === "url") i.inputMode = "url";
+    return i;
+  }
+
+  function provConnect() {
+    const presets = prov.presets;
+    const form = el("form", "prov-body");
+    form.noValidate = true;
+    form.append(el("h3", "prov-title", "Connect provider"));
+
+    const pick = el("select", "input");
+    for (const p of presets) { const o = el("option", null, p.label); o.value = p.id; pick.append(o); }
+    const name = provInput("text", "Groq"); name.maxLength = 60;
+    const url = provInput("url", "https://api.example.com/v1");
+    const key = provInput("password", "Paste the API key");
+    const keyHelp = el("span", "field-hint");
+    const link = el("a", null, "Get a key"); link.target = "_blank"; link.rel = "noopener noreferrer";
+    const warn = el("p", "prov-warn");
+    const err = el("p", "prov-err"); err.hidden = true; err.setAttribute("role", "alert");
+
+    const nameF = provField("Name", name), urlF = provField("Base URL", url, "An OpenAI-compatible address, usually ending in /v1");
+    const keyF = el("label", "field");
+    keyF.append(el("span", "field-label", "API key"), key, keyHelp);
+    const paint = () => {
+      const p = presets.find((x) => x.id === pick.value) || presets[0] || {};
+      const custom = !!p.custom;
+      nameF.hidden = urlF.hidden = !custom;
+      const who = custom ? (name.value.trim() || "the provider") : p.label;
+      warn.textContent = `Chats with these models are sent to ${who} and billed to this key. The key stays on this computer and is never shown again.`;
+      keyHelp.replaceChildren();
+      if (p.key_url) { link.href = p.key_url; keyHelp.append(link); } else keyHelp.append("Create one in the provider's dashboard");
+    };
+    pick.addEventListener("change", paint);
+    name.addEventListener("input", paint);
+
+    const cancel = el("button", "btn-quiet", "Cancel"); cancel.type = "button";
+    const go = el("button", "btn-primary", "Connect"); go.type = "submit";
+    const acts = el("div", "btn-row"); acts.append(cancel, go);
+    form.append(provField("Provider", pick), nameF, urlF, keyF, warn, err, acts);
+    paint();
+
+    cancel.addEventListener("click", provClose);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const p = presets.find((x) => x.id === pick.value) || {};
+      const k = key.value.trim();
+      err.hidden = true;
+      const fail = (m) => { err.textContent = m; err.hidden = false; };
+      if (!k) return fail("Paste the API key first.");
+      const body = { preset: p.id, key: k };
+      if (p.custom) {
+        body.label = name.value.trim(); body.base_url = url.value.trim();
+        if (!body.label) return fail("Enter a name for this provider.");
+        if (!body.base_url) return fail("Enter the provider's base URL.");
+      }
+      go.disabled = cancel.disabled = true;
+      go.textContent = "Checking key";
+      try {
+        const d = await adminReq("POST", "providers", body);
+        const pr = d.provider && typeof d.provider === "object" ? d.provider : { id: d.provider };
+        key.value = "";
+        await provLoad();
+        const row = prov.list.find((x) => x.id === pr.id) || pr;
+        provModels(row, d.available || [], row.models || pr.models || [], d.names);
+        loadRuntime();
+      } catch (x) {
+        fail(x.message || "Couldn't connect.");
+        go.disabled = cancel.disabled = false;
+        go.textContent = "Connect";
+      }
+    });
+    provShow(form);
+  }
+
+  /** The model checklist and the access choice, for a provider that is connected. */
+  function provModels(p, available, enabled, names = {}) {
+    const form = el("form", "prov-body");
+    form.noValidate = true;
+    form.append(el("h3", "prov-title", `Models from ${p.label || p.id}`));
+    // models offered earlier that the provider no longer lists stay visible, so they can be switched off
+    const ids = [...new Set([...available, ...enabled])];
+    const on = new Set(enabled);
+    const rows = ids.map((id) => {
+      const lab = el("label", "prov-model");
+      const cb = el("input"); cb.type = "checkbox"; cb.checked = on.has(id);
+      cb.addEventListener("change", () => { cb.checked ? on.add(id) : on.delete(id); count(); });
+      // the readable name (server-made: "Claude Opus 5.5"), with the id the provider uses under it
+      const name = (names && names[id]) || id;
+      const txt = el("span", "prov-model-text");
+      txt.append(el("span", "prov-model-name", name));
+      if (name !== id) txt.append(el("span", "prov-model-id", id));
+      lab.append(cb, txt);
+      return { id, lab, name };
+    });
+    const find = el("input", "input"); find.type = "search"; find.placeholder = "Filter models";
+    find.autocomplete = "off"; find.spellcheck = false; find.setAttribute("aria-label", "Filter models");
+    const tally = el("span", "prov-count");
+    const all = el("button", "btn-quiet small", "Select shown"); all.type = "button";
+    const none = el("button", "btn-quiet small", "Clear shown"); none.type = "button";
+    const tools = el("div", "prov-tools"); tools.append(find, all, none);
+    const list = el("div", "prov-list"); list.setAttribute("role", "group"); list.setAttribute("aria-label", "Models");
+    list.append(...rows.map((r) => r.lab));
+    const none0 = el("p", "empty", ids.length ? "No models match." : "This provider listed no models."); none0.hidden = true;
+    list.append(none0);
+    const shown = () => rows.filter((r) => !r.lab.hidden);
+    function count() { tally.textContent = `${on.size} of ${ids.length} selected`; }
+    find.addEventListener("input", () => {
+      const q = find.value.trim().toLowerCase();
+      for (const r of rows) r.lab.hidden = !!q && !r.id.toLowerCase().includes(q) && !r.name.toLowerCase().includes(q);
+      none0.hidden = rows.length > 0 && shown().length > 0;
+    });
+    const setShown = (v) => { for (const r of shown()) { r.lab.firstChild.checked = v; v ? on.add(r.id) : on.delete(r.id); } count(); };
+    all.addEventListener("click", () => setShown(true));
+    none.addEventListener("click", () => setShown(false));
+    none0.hidden = rows.length > 0;
+    count();
+    const pickRow = el("div", "prov-pick"); pickRow.append(tally);
+    form.append(tools, list, pickRow);
+
+    // access
+    let access = p.access === "everyone" ? "everyone" : "admins";
+    const accSeg = el("div", "segmented"); accSeg.setAttribute("role", "radiogroup"); accSeg.setAttribute("aria-label", "Who can use these models");
+    const accHint = el("span", "field-hint");
+    const ACC = { admins: ["Admins only", "Only admins can choose these models."],
+      everyone: ["Everyone", "Every account that can use Chat can choose these models. Their use is billed to this key."] };
+    const accBtns = Object.entries(ACC).map(([v, [label]]) => {
+      const b = el("button", null, label); b.type = "button"; b.setAttribute("role", "radio"); b.dataset.v = v;
+      b.addEventListener("click", () => { access = v; paintAcc(); });
+      return b;
+    });
+    const paintAcc = () => {
+      for (const b of accBtns) { const o = b.dataset.v === access; b.setAttribute("aria-checked", String(o)); b.tabIndex = o ? 0 : -1; }
+      accHint.textContent = ACC[access][1];
+    };
+    accSeg.append(...accBtns); paintAcc();
+    const accF = el("div", "field"); accF.append(el("span", "field-label", "Who can use them"), accSeg, accHint);
+    const warn = el("p", "prov-warn", `Chats with these models are sent to ${p.label || p.id} and billed to this key.`);
+    const err = el("p", "prov-err"); err.hidden = true; err.setAttribute("role", "alert");
+    const cancel = el("button", "btn-quiet", "Cancel"); cancel.type = "button";
+    const save = el("button", "btn-primary", "Save"); save.type = "submit";
+    const acts = el("div", "btn-row"); acts.append(cancel, save);
+    form.append(accF, warn, err, acts);
+
+    cancel.addEventListener("click", provClose);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      err.hidden = true; save.disabled = cancel.disabled = true;
+      try {
+        await adminReq("POST", `providers/${encodeURIComponent(p.id)}`, { models: ids.filter((id) => on.has(id)), access });
+        provClose();
+        await provLoad();
+        loadRuntime();
+      } catch (x) {
+        err.textContent = x.message || "Couldn't save."; err.hidden = false;
+        save.disabled = cancel.disabled = false;
+      }
+    });
+    provShow(form);
+  }
+
+  async function provPickModels(p, btn) {
+    btn.disabled = true;
+    provHint("");
+    try {
+      const d = await adminReq("GET", `providers/${encodeURIComponent(p.id)}/models`);
+      provModels(p, d.available || [], d.models || p.models || [], d.names);
+    } catch (x) {
+      provHint(x.message || "Couldn't list this provider's models", true);
+    } finally { btn.disabled = false; }
+  }
+
+  async function provRemove(p, btn) {
+    const ok = await Dialog.confirm(
+      `${p.label || p.id} and its key are removed from this computer. Its models disappear from Chat, Code and the API, and chats that used them switch to the default model.`,
+      { title: `Remove ${p.label || p.id}`, ok: "Remove", danger: true });
+    if (!ok) return;
+    btn.disabled = true;
+    provHint("");
+    try {
+      await adminReq("DELETE", `providers/${encodeURIComponent(p.id)}`);
+      provClose();
+      await provLoad();
+      loadRuntime();
+    } catch (x) {
+      provHint(x.message || "Couldn't remove the provider", true);
+      btn.disabled = false;
+    }
+  }
+
+  function provRender() {
+    const target = $("providersList");
+    if (!prov.list.length) {
+      empty(target, "No providers connected. Add an API key from OpenAI, Anthropic, Google Gemini, OpenRouter or any OpenAI-compatible service to use its models in Chat and Code. Chats with those models are sent to the provider.");
+      return;
+    }
+    table(target, [
+      { label: "Provider", cell: (p) => {
+        const w = el("span", "cell-text");
+        w.append(el("span", "primary", p.label || p.id));
+        if (p.base_url) w.append(el("span", "secondary", p.base_url));
+        return w;
+      } },
+      { label: "Key", cell: (p) => (p.key_hint ? el("span", "prov-key", p.key_hint) : "—") },
+      { label: "Models", num: true, cell: (p) => full((p.models || []).length) },
+      { label: "Access", cell: (p) => (p.access === "everyone" ? "Everyone" : "Admins") },
+      { label: "Actions", cell: (p) => {
+        const row = el("div", "btn-row");
+        const m = el("button", "btn small", "Models"); m.type = "button"; m.setAttribute("aria-label", `Models for ${p.label || p.id}`);
+        const r = el("button", "btn small", "Remove"); r.type = "button"; r.setAttribute("aria-label", `Remove ${p.label || p.id}`);
+        m.addEventListener("click", () => provPickModels(p, m));
+        r.addEventListener("click", () => provRemove(p, r));
+        row.append(m, r);
+        return row;
+      } },
+    ], prov.list);
+  }
+
+  async function provLoad() {
+    const panel = $("providersPanel");
+    if (!panel) return;
+    try {
+      const d = await adminReq("GET", "providers");
+      prov.list = Array.isArray(d.providers) ? d.providers : [];
+      prov.presets = Array.isArray(d.presets) ? d.presets : [];
+      panel.hidden = false;
+      provHint("");
+      provRender();
+    } catch (x) {
+      // an older server has no provider routes: leave the panel out rather than show an error on every visit
+      if (panel.hidden) return;
+      provHint(x.message || "Couldn't load providers", true);
+    }
+  }
+  $("providerAdd")?.addEventListener("click", () => {
+    if (!prov.presets.length) { provHint("Couldn't load the provider list. Reload the page and try again.", true); return; }
+    provHint("");
+    provConnect();
+  });
 
   /** The title bar's model: which one is loaded, and a dot for its state, on every tab. */
   const MODEL_STATE_WORD = { loading: "loading", unloading: "unloading", sleeping: "sleeping", loaded: "loaded" };
@@ -1737,6 +2022,7 @@
 
   async function loadSystem() {
     const runtimePromise = loadRuntime();
+    provLoad();
     const d = await get("system", { window: state.window });
     const c = d.current || {}, mem = c.memory || {}, host = d.host || {};
     const F = Object.fromEntries(d.fields.map((f, i) => [f, i]));

@@ -492,6 +492,10 @@
   const refreshNext = new Set();
   window.appShell = { setMode: (m) => setMode(m), get mode() { return mode; }, toast, openSettings: () => nav("settings"), openArchive: () => nav("archive"),
                       openDrawer: () => openDrawer(), closeDrawer: () => closeDrawer(), pillMenu: createPillMenu,
+                      // Chat's model rows for these ids (same names and notes as Chat's menu); an id Chat doesn't list
+                      // (an agent's own model such as "sonnet") keeps its id as its label
+                      modelOptions: (ids) => ids.map((id) => { const m = modelsList.find((x) => x.id === id); return m ? modelOption(m) : { value: id, label: id }; }),
+                      get modelSearch() { return MODEL_SEARCH; },   // read later: MODEL_SEARCH is declared below
                       useMemoryNow: (chatId) => { if (chatId) refreshNext.add(chatId); },
                       proposalAnswered: (doc, pid) => proposalAnswered(doc, pid),
                       chatTitle: (id) => list.find((c) => c.id === id)?.title,
@@ -3011,11 +3015,18 @@
     value: "normal",
     onSelect: (v) => setDefault({ profile: v }),
   });
+  // One model row for every model menu (Chat's here, Code's through appShell.modelOptions): the server's name,
+  // and its load state, or for a connected provider's model where it goes.
+  function modelOption(m) {
+    const desc = [m.remote ? `Sent to ${m.provider || "its provider"}` : (m.state || "unloaded"), m.vision ? "vision" : "", m.lora ? "lora" : "", m.pinned ? "pinned" : ""].filter(Boolean).join(" · ");
+    return { value: m.id, label: m.name || m.id, desc };
+  }
+  const MODEL_SEARCH = 6;   // model menus with this many models or more get a search field
   const modelMenu = createPillMenu(els.modelPill, {
     heading: "Model",
     options: [],
     value: "",
-    search: 6,
+    search: MODEL_SEARCH,
     onSelect: (v) => {
       if (current) current.model = v;
       setDefault({ model: v });
@@ -3056,12 +3067,9 @@
     // model: hidden on single-model hosts and in simple controls; selectable for new or active chats
     els.modelPill.hidden = simple || modelsList.length < 2;
     if (!simple && modelsList.length >= 2) {
-      const msig = modelsList.map((m) => `${m.id}:${m.name || m.id}:${m.state || ""}:${!!m.vision}:${!!m.lora}:${!!m.pinned}`).join("|");
+      const msig = modelsList.map((m) => `${m.id}:${m.name || m.id}:${m.state || ""}:${!!m.remote}:${m.provider || ""}:${!!m.vision}:${!!m.lora}:${!!m.pinned}`).join("|");
       if (els.modelPill.dataset.sig !== msig) {
-        modelMenu.setOptions(modelsList.map((m) => {
-          const desc = [m.state || "unloaded", m.vision ? "vision" : "", m.lora ? "lora" : "", m.pinned ? "pinned" : ""].filter(Boolean).join(" · ");
-          return { value: m.id, label: m.name || m.id, desc };
-        }));
+        modelMenu.setOptions(modelsList.map(modelOption));
         els.modelPill.dataset.sig = msig;
       }
       const mid = chosenModelId(current);

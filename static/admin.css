@@ -572,3 +572,35 @@ tbody tr.pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 
   .bars .who-link { display: block; line-height: 2.5rem; }
   .auth-check { min-height: 2.5rem; }
 }
+
+/* ---------------------------------------------------------------- providers (System tab) */
+.panel-head .hint.bad { color: var(--danger); }
+.prov-key { font-family: var(--mono); font-size: var(--t-xs); color: var(--c-muted); }
+.prov-form { margin-top: var(--s5); padding-top: var(--s5); border-top: 1px solid var(--c-line); }
+.prov-body { display: flex; flex-direction: column; gap: var(--s4); max-width: 36rem; }
+.prov-title { margin: 0; font: 600 var(--t-base)/1.3 var(--font); color: var(--ink); }
+.prov-body .field { display: flex; flex-direction: column; gap: var(--s1); }
+.prov-body .field[hidden] { display: none; }
+.prov-warn { margin: 0; color: var(--c-muted); font-size: var(--t-sm); }
+.prov-err { margin: 0; color: var(--danger); font-size: var(--t-sm); }
+.prov-tools { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+.prov-tools .input { flex: 1 1 12rem; min-width: 0; }
+.prov-list {
+  max-height: 18rem; overflow-y: auto; overscroll-behavior: contain;
+  border-top: 1px solid var(--c-line); border-bottom: 1px solid var(--c-line);
+}
+.prov-model {
+  display: flex; align-items: center; gap: var(--s3); min-height: 2.25rem; padding: 0 var(--s1);
+  border-top: 1px solid var(--c-line); color: var(--ink-2); font-size: var(--t-sm); cursor: pointer;
+}
+.prov-model:first-child { border-top: 0; }
+.prov-model input { accent-color: var(--accent); flex: none; }
+.prov-model-text { display: flex; flex-direction: column; min-width: 0; padding: var(--s1) 0; }
+.prov-model-name { color: var(--ink); overflow-wrap: anywhere; }
+.prov-model-id { min-width: 0; overflow-wrap: anywhere; color: var(--c-muted); font-size: var(--t-xs); }
+.prov-pick { color: var(--c-muted); font-size: var(--t-xs); margin-top: calc(-1 * var(--s2)); }
+.prov-list .empty { padding: var(--s3) var(--s1); }
+@media (pointer: coarse) {
+  .prov-model { min-height: 2.75rem; }
+  .prov-model input { width: 1.25rem; height: 1.25rem; }
+}

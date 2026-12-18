@@ -8,11 +8,14 @@ pre-releases.
 
 ## [Unreleased]
 
+- The model proxy can record every model exchange (request messages, reply text, reasoning, tool calls, token usage, time to first token, Context Guard changes) to a daily JSON Lines file when `SHIEL_TRACE_DIR` is set; it is off by default and never records API keys
+- Admin > System > Providers: paste an OpenAI, Anthropic, Google Gemini, OpenRouter or other OpenAI-compatible API key, pick the models to offer, and they appear in Chat, Code and the API as models that go outside; the key stays on this computer and the model proxy adds it (`providers.json`)
 - The privacy indicator moved from the composer to the top bar as an icon button (a lock, a globe, or a question mark), and the Details panel now has a Privacy section listing what stays on this computer and what goes outside.
 - Gemma 4 models use a full-size (f16) KV cache, which decodes 20-30% faster on Apple GPUs for about 0.5 GiB more memory at 32K context; new entries get it from the catalog's `kv_type`, and an existing `models.json` entry opts in with `"kv_type": "f16"`
 - The model server's K and V cache types are never mixed (5-9x slower on Apple GPUs): a lone `-ctk` or `-ctv` in `extra_args` sets both sides, and if they differ, K wins with a warning
 - The model server's prompt cache is now sized to the machine's memory (512 MB on 8 GB, 2 GB on 16 GB, 4 GB on 32 GB) instead of 8 GB, so models stay within their memory budget; `cache_ram_mib` in `models.json` overrides it.
 - Chat tells the model its own name, so a chat on Gemma no longer says it runs on Qwen4.
+- Gemma 4 no longer ends Chat replies with a "Strongest objection" section. The accuracy rules now ask the model to deal with a serious objection from its thinking inside the part of the answer it bears on, never as its own section or heading, and to leave objections out when there are none.
 - On phones, sending the first message of a new chat now hides the greeting; it used to stay on top of the conversation when the message box lost focus.
 - Without systemd or launchd, `shiel start` now waits until the web app answers and fails with the end of the log when a part dies (for example a port already in use) instead of always reporting success, and it refuses to start when another process already holds the port. `shiel stop` waits for the old processes to exit, so `shiel restart` no longer races the old server.
 - `shiel status` with a hand-written `webui.json` (no `stack.json`) checks the configured `upstream` instead of port 8080, shows the model name, reports a port held by another process as stopped, and shows the API port when it runs. `shiel start` starts the API proxy for a hand-written config when `api-proxy.json` exists.

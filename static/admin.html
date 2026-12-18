@@ -214,6 +214,15 @@
       <header class="panel-head"><h2>Loaded models &amp; hot-swap</h2><span class="hint" id="runtimeHint"></span></header>
       <div class="table-wrap" id="runtimeModels"></div>
     </article>
+    <article class="tile panel c12" id="providersPanel" hidden>
+      <header class="panel-head">
+        <h2>Providers</h2>
+        <span class="hint" id="providersHint">Use models from OpenAI, Anthropic and others with an API key</span>
+        <button type="button" class="btn small" id="providerAdd">Connect provider</button>
+      </header>
+      <div class="table-wrap" id="providersList"></div>
+      <div class="prov-form" id="providerForm" hidden></div>
+    </article>
     <article class="tile panel c6">
       <header class="panel-head"><h2>Memory</h2><span class="hint" id="memHint"></span></header>
       <div class="chart" id="memChart" data-skel="chart"></div>
