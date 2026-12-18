@@ -55,6 +55,8 @@ body {
   padding-top: env(safe-area-inset-top);
   background: var(--ground); color: var(--on-ground);
 }
+/* Shiel Desktop on macOS draws its window buttons over the strip's left end (admin.js marks the page). */
+body.embedded.platform-macos .strip { padding-left: 5.25rem; }
 .strip-id { flex: none; display: flex; align-items: center; gap: .5rem; min-width: 0; }
 .strip .back { margin-right: -.125rem; }
 .strip .back svg { width: 1.25rem; height: 1.25rem; }

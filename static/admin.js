@@ -3,6 +3,13 @@
 (() => {
   "use strict";
   const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
+  // In Shiel Desktop the window has no title bar: the strip is what drags it, and on macOS it leaves room for
+  // the window buttons (admin.css), as setup.js does for its top bar.
+  if (window.__TAURI_INTERNALS__) {
+    document.body.classList.add("embedded");
+    if (/Mac/i.test(navigator.platform || navigator.userAgent)) document.body.classList.add("platform-macos");
+    document.querySelector(".strip")?.setAttribute("data-tauri-drag-region", "deep");
+  }
   // touch.js keeps a sideways drag from becoming the Home Screen app's back navigation
   const $ = (id) => document.getElementById(id);
   const SVGNS = "http://www.w3.org/2000/svg";
