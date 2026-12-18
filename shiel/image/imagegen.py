@@ -38,6 +38,7 @@ import base64
 import glob
 import hashlib
 import http.client
+import importlib
 import io
 import json
 import os
@@ -3650,7 +3651,8 @@ SERVICE = Service()
 # Optional local engine extension (not distributed): another ComfyUI to render on, with its own settings, models and
 # routes. Everything below the hooks is guarded by `if _ext`; without the module nothing changes.
 try:
-    from shiel.image import remote_local as _ext
+    # import_module, not `from shiel.image import ...`: only it names the missing submodule in the error
+    _ext = importlib.import_module("shiel.image.remote_local")
 except ImportError as _e:
     if _e.name != "shiel.image.remote_local":
         raise
