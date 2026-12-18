@@ -26,6 +26,7 @@ import gguf_header  # noqa: E402
 import hostos  # noqa: E402
 import hwprobe  # noqa: E402
 import setup_plan  # noqa: E402
+from shiel.runtime import compat  # noqa: E402
 from shiel.runtime import memctl  # noqa: E402
 from shiel.runtime import providers  # noqa: E402
 
@@ -46,6 +47,8 @@ DEFAULT_POLICY = {
     "use_llama_router": False,
     "safety_margin_gb": None,
 }
+
+UPSTREAM_LIST_TTL = 60.0   # seconds between background reads of an external server's model list (no models.json)
 
 _HYBRID_SSM_MARKERS = ("ssm", "mamba", "rwkv", "qwen4", "deltanet", "recurrent")
 _SPLIT_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
@@ -80,6 +83,8 @@ class ModelSpec:
     pack_meta: dict = field(default_factory=dict)
     provider: str = ""        # a provider model (shiel/runtime/providers.py): the provider's id; never read from models.json
     served_model: str = ""    # the name that provider expects (the proxy sends it instead of `id`)
+    from_server: bool = False  # listed by the fallback's external server: offered to pick, never picked
+                               # automatically (fast, vision); never read from models.json
     warnings: list = field(default_factory=list, repr=False, compare=False)
 
     @property
@@ -160,6 +165,8 @@ class ModelSpec:
             d.pop("chat_template")
         if not d.get("kv_type"):
             d.pop("kv_type", None)
+        if not d.get("from_server"):
+            d.pop("from_server", None)
         if not d.get("provider"):
             d.pop("provider", None)
             d.pop("served_model", None)
@@ -600,6 +607,75 @@ def lora_summary(current_cfg, launched_cfg=None):
     }
 
 
+def _read_key(path):
+    """The first line of an API key file, or "" when it can't be read (as api_proxy.py reads its key)."""
+    try:
+        with open(os.path.expanduser(path)) as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def _list_server_models(url, api_key):
+    """([(id, context size or 0)], None) from GET <url>/v1/models, or (None, why it couldn't be read)."""
+    st, body = compat._http_get(url, api_key, compat.PROBE_TIMEOUT)("/v1/models")
+    items = body.get("data") if isinstance(body, dict) else None
+    if st != 200 or not isinstance(items, list):
+        return None, ("no answer" if not st else f"HTTP {st}" if st != 200 else "not a model list")
+    out = []
+    for e in items:
+        mid = e.get("id") if isinstance(e, dict) else None
+        if isinstance(mid, str) and mid.strip():
+            out.append((mid.strip(), compat.context_from_models([e])))
+    return out, None
+
+
+class _ServerModels:
+    """The models an external server lists, read in a background thread at most every UPSTREAM_LIST_TTL
+    seconds, so a registry read never waits on the network. Until the first read ends there are none; a
+    read that fails keeps the last listing and is logged once, until a read works again."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._source = None     # (url, api_key) the listing belongs to
+        self._models = ()
+        self._due = 0.0
+        self._busy = False
+        self._failing = False
+
+    def current(self, url, api_key):
+        """The latest listing for this server, starting a background read when one is due."""
+        with self._lock:
+            if self._source != (url, api_key):
+                self._source, self._models, self._due, self._failing = (url, api_key), (), 0.0, False
+            if not self._busy and time.monotonic() >= self._due:
+                self._busy = True
+                try:
+                    threading.Thread(target=self._read, args=(url, api_key), daemon=True,
+                                     name="shiel-server-models").start()
+                except RuntimeError as e:   # no new threads (at interpreter exit, or at a limit): try later
+                    self._busy = False
+                    self._due = time.monotonic() + UPSTREAM_LIST_TTL
+                    logger.warning("Couldn't start reading the model list at %s: %s", url, e)
+            return self._models
+
+    def _read(self, url, api_key):
+        got, why = None, "the read stopped"
+        try:
+            got, why = _list_server_models(url, api_key)
+        finally:
+            with self._lock:
+                self._busy = False
+                if self._source == (url, api_key):   # else the next current() reads the new server at once
+                    self._due = time.monotonic() + UPSTREAM_LIST_TTL
+                    if got is not None:
+                        self._models, self._failing = tuple(got), False
+                    elif not self._failing:
+                        self._failing = True
+                        logger.warning("Couldn't read the model list at %s (%s): the model picker keeps the "
+                                       "models it had", url, why)
+
+
 class RegistryStore:
     """Thread-safe model registry backed by `models.json` with mtime hot-reload."""
 
@@ -626,6 +702,8 @@ class RegistryStore:
         self._policy = dict(DEFAULT_POLICY)
         self._warnings = []
         self._loaded = False
+        self._server_models = _ServerModels()
+        self._server = None     # (url, api_key) of the fallback's external server, whose models it adds
         self.reload(force=True)
 
     @property
@@ -643,6 +721,7 @@ class RegistryStore:
             _stat_sig(self.webui_path),
             _stat_sig(self.api_proxy_path),
             psig,
+            ("server", self._server_models.current(*self._server) if self._server else ()),
         )
 
     def _merge_providers(self, models):
@@ -732,6 +811,7 @@ class RegistryStore:
         backend = str(stack.get("backend") or "").strip().lower()
         model_path = str(stack.get("model_path") or "").strip()
 
+        self._server = None
         if model_id or upstream or model_path:
             mid = model_id or "default"
             if backend in ("external", "ollama") or (upstream and not model_path):
@@ -773,6 +853,20 @@ class RegistryStore:
             estimate_model_memory(spec, catalog=cat)
             models[spec.id] = spec
             warnings.extend(spec.warnings)
+
+            # Another OpenAI-compatible server (oMLX, LM Studio, vLLM, Ollama...): setup names one of its models,
+            # but every model it lists can be picked. The listing is read in the background (see _ServerModels).
+            if engine == "external" and upstream:
+                self._server = (upstream, _read_key(proxy.get("api_key_path") or hostos.config_path("api-key")))
+                proxy_names = proxy.get("models") if isinstance(proxy.get("models"), dict) else {}
+                for sid, sctx in self._server_models.current(*self._server):
+                    if sid in models or sid in proxy_names:   # an api-proxy.json name keeps its meaning (below)
+                        continue
+                    extra = ModelSpec(id=sid, name=sid, engine="external", ctx=sctx or per_slot_ctx,
+                                      parallel=parallel, upstream_url=upstream, from_server=True)
+                    estimate_model_memory(extra, catalog=cat)
+                    models[extra.id] = extra
+                    warnings.extend(extra.warnings)
 
         # Import api-proxy.json LoRA / model aliases.
         proxy_models = proxy.get("models")
@@ -952,7 +1046,7 @@ class RegistryStore:
                 if target in self._models:
                     return target
             for spec in self._models.values():
-                if spec.vision or spec.mmproj:
+                if (spec.vision or spec.mmproj) and not spec.from_server:
                     return spec.id
             return None
 
@@ -966,7 +1060,7 @@ class RegistryStore:
             if not self._models:
                 return None
             pinned = [m for m in self._models.values() if m.pinned]
-            pool = pinned or list(self._models.values())
+            pool = pinned or [m for m in self._models.values() if not m.from_server] or list(self._models.values())
             best = min(pool, key=lambda m: (m.est_total_gb if m.est_total_gb > 0 else 1e9, m.id))
             return best.id
 
