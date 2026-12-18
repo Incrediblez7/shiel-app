@@ -16,6 +16,7 @@
 // sends the "updated" time the note was read at; a note changed in Obsidian meanwhile asks before replacing.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const ICON_CLOSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   const ICON_BACK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>';
@@ -140,7 +141,7 @@
       if (!kv) continue;
       let v = kv[2].trim();
       if (/^".*"$/.test(v)) { try { v = JSON.parse(v); } catch {} }
-      else if (/^\d{9,12}(\.\d+)?$/.test(v)) v = new Date(parseFloat(v) * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+      else if (/^\d{9,12}(\.\d+)?$/.test(v)) v = new Date(parseFloat(v) * 1000).toLocaleString(UI_LANG, { dateStyle: "medium", timeStyle: "short" });
       if (v) rows.push([kv[1], v]);
     }
     return [rows, text.slice(m[0].length)];
@@ -214,7 +215,7 @@
   function saved(t) {
     if (!t) return "";
     const d = new Date(t * 1000);
-    return `Updated ${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+    return `Updated ${d.toLocaleDateString(UI_LANG, { month: "short", day: "numeric" })}, ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
   }
 
   function setMode(mode) {

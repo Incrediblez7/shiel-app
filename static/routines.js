@@ -11,6 +11,7 @@
 // seconds, so either works.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const CLOCK = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>';
   const CHECK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
@@ -57,7 +58,7 @@
     try { return new Intl.DateTimeFormat("en-CA", { timeZone: tz || undefined, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
     catch { return new Date().toISOString().slice(0, 10); }
   }
-  const dayName = (code, style = "short") => new Date(2024, 0, 1 + DAYS.indexOf(code)).toLocaleDateString(undefined, { weekday: style });   // 1 Jan 2024 was a Monday
+  const dayName = (code, style = "short") => new Date(2024, 0, 1 + DAYS.indexOf(code)).toLocaleDateString(UI_LANG, { weekday: style });   // 1 Jan 2024 was a Monday
 
   // ------------------------------------------------------------ shared data
   let data = null, loading = null;

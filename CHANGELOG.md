@@ -17,6 +17,8 @@ pre-releases.
 - Chat tells the model its own name, so a chat on Gemma no longer says it runs on Qwen4.
 - Gemma 4 no longer ends Chat replies with a "Strongest objection" section. The accuracy rules now ask the model to deal with a serious objection from its thinking inside the part of the answer it bears on, never as its own section or heading, and to leave objections out when there are none.
 - On phones, sending the first message of a new chat now hides the greeting; it used to stay on top of the conversation when the message box lost focus.
+- Setup shows progress while a Draw Things image model downloads, by measuring how much the models folder has grown against the download size; the step used to sit at 0% for the whole 12-16 GB download.
+- Day and month names (the home greeting, Archive, Admin charts, routines, and dates in lists and notes) now follow the app's language instead of the browser's, so a Chinese browser no longer shows "Happy 星期五" in English text; numbers still follow the browser.
 - Without systemd or launchd, `shiel start` now waits until the web app answers and fails with the end of the log when a part dies (for example a port already in use) instead of always reporting success, and it refuses to start when another process already holds the port. `shiel stop` waits for the old processes to exit, so `shiel restart` no longer races the old server.
 - `shiel status` with a hand-written `webui.json` (no `stack.json`) checks the configured `upstream` instead of port 8080, shows the model name, reports a port held by another process as stopped, and shows the API port when it runs. `shiel start` starts the API proxy for a hand-written config when `api-proxy.json` exists.
 

@@ -6,6 +6,7 @@
 // sits after the context window and repaints on the "shiel:privacy" event.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   const C = window.PanelCommon;
   const { el, isNum, fmtN, full, fmtChars, clampPct, fmtPct, cap, section, row, num, chip, empty, meter, collapsible } = C;
   const EFFORT = { none: "Off", off: "Off", low: "Low", medium: "Medium", high: "High", xhigh: "Max", max: "Max" };
@@ -52,7 +53,7 @@
   // the button puts "/compact " in the message box, where a few words after it say what to keep
   function compacting(d) {
     const c = d.compact, out = [];
-    const t = c && isNum(c.at) ? new Date(c.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
+    const t = c && isNum(c.at) ? new Date(c.at).toLocaleString(UI_LANG, { dateStyle: "medium", timeStyle: "short" }) : "";
     if (c) out.push(el("p", "pc-note", `Earlier messages ${c.auto ? "were summarized automatically" : "summarized"}${t ? ` on ${t}` : ""}`
       + (isNum(c.before) && isNum(c.after) ? ` (${fmtN(c.before)} → ${fmtN(c.after)} tokens).` : ".")));
     else if (isNum(d.auto_compact_at)) out.push(el("p", "pc-note", `Earlier messages are summarized automatically past ${fmtN(d.auto_compact_at)} tokens.`));

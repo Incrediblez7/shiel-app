@@ -24,6 +24,7 @@
    that follows a send must not bring it back over the new messages. */
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   const MIN = 6e4, HOUR = 36e5, DAY = 864e5;
 
   function el(tag, cls, text) {
@@ -41,9 +42,9 @@
     const today = new Date(now); today.setHours(0, 0, 0, 0);
     if (at >= today.getTime()) return `${Math.floor(age / HOUR)}h`;
     if (at >= today.getTime() - DAY) return "Yesterday";
-    if (at >= today.getTime() - 6 * DAY) return d.toLocaleDateString(undefined, { weekday: "short" });
+    if (at >= today.getTime() - 6 * DAY) return d.toLocaleDateString(UI_LANG, { weekday: "short" });
     const sameYear = d.getFullYear() === today.getFullYear();
-    return d.toLocaleDateString(undefined, sameYear ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
+    return d.toLocaleDateString(UI_LANG, sameYear ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
   }
 
   let uid = 0;

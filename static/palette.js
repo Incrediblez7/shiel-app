@@ -28,6 +28,7 @@
 // reachable wherever a keyboard is.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   if (window.Palette) return;
 
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -133,7 +134,7 @@
     const h = Math.floor(m / 60);
     if (h < 24) return `${h}h ago`;
     const d = Math.floor(h / 24);
-    return d < 31 ? `${d}d ago` : new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: d > 330 ? "numeric" : undefined });
+    return d < 31 ? `${d}d ago` : new Date(t).toLocaleDateString(UI_LANG, { month: "short", day: "numeric", year: d > 330 ? "numeric" : undefined });
   };
   const baseName = (p) => String(p || "").split("/").filter(Boolean).pop() || String(p || "");
 

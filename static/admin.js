@@ -2,6 +2,7 @@
 // All names and labels from the server go in with textContent, never innerHTML.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   // touch.js keeps a sideways drag from becoming the Home Screen app's back navigation
   const $ = (id) => document.getElementById(id);
   const SVGNS = "http://www.w3.org/2000/svg";
@@ -70,7 +71,7 @@
   }
   const msText = (v) => (v < 1 ? "<1 ms" : v < 10000 ? `${full(v)} ms` : `${(v / 1000).toFixed(1)} s`);
   const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const dateTime = (t) => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const dateTime = (t) => new Date(t * 1000).toLocaleString(UI_LANG, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
   const who = (o) => o || "Shared API key";
   function empty(target, text) { target.replaceChildren(el(target.tagName === "UL" || target.tagName === "OL" ? "li" : "p", "empty", text)); }
 
@@ -218,7 +219,7 @@
       if (i % labelEvery === 0 && i + labelEvery <= buckets.length - 1 || i === buckets.length - 1) {
         const tx = svg("text", { x: cx, y: H - 7, "text-anchor": "middle", class: current ? "now" : "" });
         tx.textContent = bucketS === 3600 ? new Date(t * 1000).toLocaleTimeString([], { hour: "numeric" })
-          : new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+          : new Date(t * 1000).toLocaleDateString(UI_LANG, { month: "short", day: "numeric" });
         s.append(tx);
       }
       const hit = svg("rect", { x: L + band * i, y: T - 4, width: band, height: H - T - B + 4, rx: Math.min(6, band / 3), class: "band", tabindex: "0",
@@ -267,8 +268,8 @@
   }
   function labelOf(t, bucketS) {
     const d = new Date(t * 1000);
-    return bucketS === 3600 ? d.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })
-      : d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+    return bucketS === 3600 ? d.toLocaleString(UI_LANG, { weekday: "short", hour: "numeric", minute: "2-digit" })
+      : d.toLocaleDateString(UI_LANG, { weekday: "short", month: "short", day: "numeric" });
   }
   function niceStep(max) {
     const raw = max / 4, mag = 10 ** Math.floor(Math.log10(raw || 1));
@@ -425,7 +426,7 @@
         day = d;
         const today = new Date().toDateString(), yest = new Date(Date.now() - 86400000).toDateString();
         target.append(el("li", "day", d === today ? "Today" : d === yest ? "Yesterday" :
-          new Date(a.at * 1000).toLocaleDateString([], { weekday: "long", month: "long", day: "numeric" })));
+          new Date(a.at * 1000).toLocaleDateString(UI_LANG, { weekday: "long", month: "long", day: "numeric" })));
       }
       const li = el("li", "item" + (a.kind === "chat.reply" && a.detail?.status === "error" ? " failed" : ""));
       const tm = el("time", null, compactMode ? ago(a.at).replace(" ago", "") : clock(a.at));

@@ -2,6 +2,7 @@
 // Chats live on the server per account (see api.js); this file keeps a working copy.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   const $ = (s) => document.querySelector(s);
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const els = {
@@ -1261,7 +1262,7 @@
   // has no profiles and no chat list, so it gets no "<profile> mode" or first-chat line.
   function subline(name, h, prof = profileById(modeId()), { code = false } = {}) {
     const d = new Date(), day = d.getDay();
-    const dayName = d.toLocaleDateString(undefined, { weekday: "long" });
+    const dayName = d.toLocaleDateString(UI_LANG, { weekday: "long" });
     const n = name ? `, ${name}` : "";
     const pool = [`Happy ${dayName}${n}. Ask anything, or pick up where you left off.`];
     if (day === 1) pool.push(`A fresh week${n}. What's first on the list?`);
@@ -1282,7 +1283,7 @@
     wrap.dataset.id = m.id || "";
     // a chat brought in from another app (importer.py) says so above its first message
     if (i === 0 && current?.import?.label) {
-      const when = current.import.at ? new Date(current.import.at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
+      const when = current.import.at ? new Date(current.import.at).toLocaleDateString(UI_LANG, { day: "numeric", month: "short", year: "numeric" }) : "";
       wrap.append(el("p", "import-note", `Imported from ${current.import.label}${when ? ` on ${when}` : ""}. Tool steps show what ran there; nothing runs again here.`));
     }
     if (m.role === "user" && m.routine && window.Routines) {   // a routine's scheduled run (routines.js): one compact line

@@ -1,6 +1,7 @@
 // Settings page: saved to the account on the server, so every device gets the same.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   const root = document.getElementById("view-settings");
   let account = "";
   let authMode = "";
@@ -1228,7 +1229,7 @@
           catch (e) { b.disabled = false; window.appShell.toast(`Couldn't generate a new key: ${e.message}`, { error: true }); }
         };
         row.append(b);
-        const made = info.created ? `Created ${new Date(info.created * 1000).toLocaleDateString(undefined, { dateStyle: "medium" })}. ` : "";
+        const made = info.created ? `Created ${new Date(info.created * 1000).toLocaleDateString(UI_LANG, { dateStyle: "medium" })}. ` : "";
         box.append(el("span", "field-label", "Rotate key"),
           el("p", "field-hint", `${made}Generating a new key replaces the current one immediately.`), row);
         fields.push(box);
@@ -1778,7 +1779,7 @@
     const log = el("ul", "code-set-log");
     for (const i of (plug.installs || []).slice(0, 10)) {
       const li = el("li");
-      li.append(el("span", "code-set-when", new Date(i.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })),
+      li.append(el("span", "code-set-when", new Date(i.at * 1000).toLocaleString(UI_LANG, { dateStyle: "medium", timeStyle: "short" })),
         el("span", null, `${i.outcome === "allowed" ? "Allowed" : "Declined"}: ${i.target}`));
       li.title = i.command;
       log.append(li);

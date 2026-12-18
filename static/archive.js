@@ -7,6 +7,7 @@
 // Select rows with ⌘/Ctrl-click or Shift-click, or right-click for the menu. Styles: archive.css.
 (() => {
   "use strict";
+  const UI_LANG = document.documentElement.lang || "en";   // names of days and months follow the UI language, not the browser's
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const ICON = {
     restore: '<svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.6-5.9M4 4.5v4h4"/></svg>',
@@ -51,10 +52,10 @@
     if (days === 1) return ["1", "Yesterday"];
     if (days < 7) return ["2", "Previous 7 days"];
     if (days < 30) return ["3", "Previous 30 days"];
-    const label = d.toLocaleDateString(undefined, { month: "long", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+    const label = d.toLocaleDateString(UI_LANG, { month: "long", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
     return [`4-${String(9999 - d.getFullYear()).padStart(4, "0")}${String(99 - d.getMonth()).padStart(2, "0")}`, label];
   }
-  const dateOf = (at) => new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: new Date(at).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
+  const dateOf = (at) => new Date(at).toLocaleDateString(UI_LANG, { month: "short", day: "numeric", year: new Date(at).getFullYear() === new Date().getFullYear() ? undefined : "numeric" });
   const folder = (p) => String(p || "").split("/").filter(Boolean).pop() || "";
 
   const allEntries = () => [
