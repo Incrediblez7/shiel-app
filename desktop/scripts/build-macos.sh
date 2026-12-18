@@ -91,7 +91,7 @@ DMGBUILD_PIN="$(grep -E '^dmgbuild==' dmg/requirements.txt | head -n1)"
 [ -n "$DMGBUILD_PIN" ] || { echo "error: dmgbuild is not pinned in dmg/requirements.txt" >&2; exit 1; }
 if [ "$("$DMGBUILD_VENV/bin/python" -m pip freeze 2>/dev/null | grep -i '^dmgbuild==' || true)" != "$DMGBUILD_PIN" ]; then
   echo "==> installing $DMGBUILD_PIN into $DMGBUILD_VENV"
-  "${SHIEL_DMG_PYTHON:-python3}" -m venv "$DMGBUILD_VENV"
+  "${SHIEL_DMG_PYTHON:-python3}" -m venv --clear "$DMGBUILD_VENV"
   "$DMGBUILD_VENV/bin/python" -m pip install --quiet --disable-pip-version-check -r dmg/requirements.txt
 fi
 
