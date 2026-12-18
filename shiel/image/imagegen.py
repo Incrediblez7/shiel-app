@@ -37,6 +37,7 @@ Civitai API key (optional, needed for some downloads): ~/.config/shiel/civitai-a
 import base64
 import glob
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -44,6 +45,7 @@ import random
 import re
 import secrets
 import shutil
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -256,20 +258,126 @@ def _owner_dir(owner):
 
 
 # ---------------------------------------------------------------- ComfyUI client
+class ComfyClient:
+    """HTTP + websocket access to one ComfyUI. base is a URL or a function returning it. headers (a dict) go on every
+    request and the websocket handshake; query (a dict) is appended to every URL; ssl_context replaces the default
+    TLS verification; peer_check(der_certificate) runs after each TLS handshake and raises to refuse the peer."""
+
+    def __init__(self, base, headers=None, query=None, ssl_context=None, peer_check=None):
+        self._base = base
+        self.headers = dict(headers or {})
+        self.query = dict(query or {})
+        self.ssl_context = ssl_context
+        self.peer_check = peer_check
+
+    @property
+    def base(self):
+        return (self._base() if callable(self._base) else self._base).rstrip("/")
+
+    def url(self, path):
+        if not self.query:
+            return self.base + path
+        return self.base + path + ("&" if "?" in path else "?") + urllib.parse.urlencode(self.query)
+
+    def _open(self, req, timeout):
+        if self.ssl_context is None and self.peer_check is None:
+            return urllib.request.urlopen(req, timeout=timeout)
+        return urllib.request.build_opener(_CheckedHandler(self.ssl_context, self.peer_check)).open(req, timeout=timeout)
+
+    def request(self, method, path, body=None, timeout=15, raw=False):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = dict(self.headers, **({"Content-Type": "application/json"} if data else {}))
+        req = urllib.request.Request(self.url(path), data=data, method=method, headers=headers)
+        with self._open(req, timeout) as r:
+            out = r.read()
+        return out if raw else (json.loads(out) if out else None)
+
+    def ws_connect(self, client_id, timeout=20):
+        """The /ws event stream for this client id."""
+        kw = {"timeout": timeout}
+        if self.headers:
+            kw["header"] = [f"{k}: {v}" for k, v in self.headers.items()]
+        if self.ssl_context is not None and self.base.startswith("https:"):
+            kw["sslopt"] = {"cert_reqs": self.ssl_context.verify_mode, "check_hostname": self.ssl_context.check_hostname}
+        q = urllib.parse.urlencode(dict(self.query, clientId=client_id))
+        ws = websocket.create_connection(self.base.replace("http", "ws", 1) + "/ws?" + q, **kw)
+        if self.peer_check is not None and hasattr(ws.sock, "getpeercert"):
+            try:
+                self.peer_check(ws.sock.getpeercert(binary_form=True))
+            except BaseException:
+                ws.close()
+                raise
+        return ws
+
+    def online(self, timeout=3):
+        try:
+            self.request("GET", "/system_stats", timeout=timeout)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+
+class _CheckedConnection(http.client.HTTPSConnection):
+    peer_check = None
+
+    def connect(self):
+        super().connect()
+        if self.peer_check is not None:
+            try:
+                self.peer_check(self.sock.getpeercert(binary_form=True))
+            except BaseException:
+                self.sock.close()
+                raise
+
+
+class _CheckedHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context, peer_check):
+        super().__init__(context=context or ssl.create_default_context())
+        self.conn = type("CheckedConnection", (_CheckedConnection,), {"peer_check": staticmethod(peer_check) if peer_check else None})
+
+    def https_open(self, req):
+        return self.do_open(self.conn, req, context=self._context)
+
+
+LOCAL = ComfyClient(lambda: CFG["comfy"])
+
+
 def comfy(method, path, body=None, timeout=15, raw=False):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(CFG["comfy"] + path, data=data, method=method,
-                                 headers={"Content-Type": "application/json"} if data else {})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        out = r.read()
-    return out if raw else (json.loads(out) if out else None)
+    """A request to the local ComfyUI."""
+    return LOCAL.request(method, path, body, timeout, raw)
+
+
+def _call(client, method, path, body=None, timeout=15, raw=False):
+    """A request to client's ComfyUI (None: the local one, through comfy() so it can be replaced)."""
+    if client is None or client is LOCAL:
+        args = [method, path] + ([body] if body is not None else [])
+        return comfy(*args, timeout=timeout, **({"raw": True} if raw else {}))
+    return client.request(method, path, body, timeout, raw)
+
+
+def _target(x):
+    """Where images for these params or image settings render: "local", or the name of the local engine extension's
+    target. Always "local" without the extension."""
+    return (_ext.target(x) or "local") if _ext else "local"
+
+
+def _job_target(p):
+    return (p or {}).get("target") or "local"
+
+
+def _client_for(p):
+    """The ComfyUI client a job's params render on: None for the local one."""
+    return _ext.client_for(p) if _ext and _job_target(p) != "local" else None
 
 
 _options = {"samplers": None, "schedulers": None, "at": 0}
 
 
-def sampler_options():
-    """Sampler and scheduler names the engine accepts (cached; static list while it's down)."""
+def sampler_options(target=None):
+    """Sampler and scheduler names the engine accepts (cached; static list while it's down). target: another
+    engine's, from the extension."""
+    if target not in (None, "local") and _ext:
+        return _ext.sampler_options(target) or (FALLBACK_SAMPLERS, FALLBACK_SCHEDULERS)
     if _options["samplers"] and time.time() - _options["at"] < 3600:
         return _options["samplers"], _options["schedulers"]
     try:
@@ -658,6 +766,8 @@ class _DTImages:
 
 def dt_ckpt(m):
     """The model's Draw Things checkpoint when Draw Things can render it here, else None."""
+    if (m or {}).get("ext"):
+        return None
     name = ((m or {}).get("files") or {}).get("drawthings")
     if not (name and CFG.get("drawthings") and dt_cli()):
         return None
@@ -668,12 +778,14 @@ def use_drawthings(p):
     """Whether this job renders in Draw Things: the model has a copy there, no LoRAs (those are ComfyUI / MLX
     files), and the sampler has a faithful match. Regional jobs (p["regional"]) need ComfyUI's masked conditioning
     and never use Draw Things."""
-    m = get_model(p.get("model"))
+    m = _gm(p.get("model"), _job_target(p))
     return (not p.get("regional") and bool(dt_ckpt(m)) and all(dt_lora_file(l["name"]) for l in p.get("loras") or [])
             and dt_sampler_for(m, p) is not None)
 
 
 def model_online(m):
+    if (m or {}).get("ext"):
+        return bool(_ext.online(m))
     return bool(dt_ckpt(m)) or engine_online((m or {}).get("engine", "comfy"))
 
 
@@ -918,6 +1030,8 @@ def _has_comfy_files(m):
 def _own_files(m):
     """True when the model's own engine (ComfyUI or MLX) has its files. LoRA jobs need these: Draw Things
     renders only without LoRAs."""
+    if m.get("ext"):
+        return True
     if m.get("engine") == "mlx":
         return _has_mlx_files(m)
     return _has_comfy_files(m)
@@ -927,10 +1041,8 @@ def _slug(fn):
     return re.sub(r"[^a-z0-9._-]+", "-", os.path.splitext(fn)[0].lower()).strip("-.")[:60] or "checkpoint"
 
 
-def models():
-    """Installed models, {id: definition with "id"}, in menu order (built-ins first). Cached for a few seconds."""
-    if time.time() - _models_cache["at"] < 5:
-        return _models_cache["models"]
+def model_defs():
+    """Model definitions from the built-ins and imagegen.json, installed or not: ({id: definition}, config's models)."""
     defs = {k: dict(v) for k, v in BUILTIN_MODELS.items()}
     if CFG.get("checkpoint"):   # older config key: the WAI entry's file
         defs[LEGACY_MODEL] = _merge(defs[LEGACY_MODEL], {"files": {"checkpoint": CFG["checkpoint"]}})
@@ -938,6 +1050,17 @@ def models():
     for k, v in cfg_models.items():
         if MODEL_ID.match(str(k)) and isinstance(v, dict):
             defs[k] = _merge(defs.get(k) or {"name": k, "version": "", "family": "", "about": ""}, v)
+    return defs, cfg_models
+
+
+def models(target=None):
+    """Installed models, {id: definition with "id"}, in menu order (built-ins first). Cached for a few seconds.
+    target: another engine's models (from the extension); None or "local": this computer's."""
+    if target not in (None, "local") and _ext:
+        return _ext.models(target)
+    if time.time() - _models_cache["at"] < 5:
+        return _models_cache["models"]
+    defs, cfg_models = model_defs()
     used = {(d.get("files") or {}).get("checkpoint") for d in defs.values()}
     try:
         names = sorted(os.listdir(CKPT_DIR), key=str.lower)
@@ -970,12 +1093,24 @@ def models():
     return out
 
 
-def get_model(mid):
-    return models().get(mid) if isinstance(mid, str) else None
+def _gm(mid, target):
+    """get_model for a target: the plain one-argument call for this computer."""
+    return get_model(mid, target) if target not in (None, "local") else get_model(mid)
 
 
-def default_model_id():
-    ms = models()
+def get_model(mid, target=None):
+    if not isinstance(mid, str):
+        return None
+    if target not in (None, "local") and _ext:
+        return _ext.get_model(mid, target)
+    m = models().get(mid)
+    if m is None and target is None and _ext:
+        m = _ext.known_model(mid)   # a model only another engine has (cached, never probes)
+    return m
+
+
+def default_model_id(target=None):
+    ms = models(target)
     if CFG.get("default_model") in ms:
         return CFG["default_model"]
     return next(iter(ms), None)
@@ -1013,16 +1148,18 @@ def _stored_model(img):
     return img.get("model") or (LEGACY_MODEL if any(k in img for k in PER_MODEL) else None)
 
 
-def settings_model(img):
+def settings_model(img, target=None):
     """The model id an account's image settings point at (the default when it's missing or not installed)."""
+    t = target or _target(img)
     mid = _stored_model(img)
-    return mid if get_model(mid) else default_model_id()
+    return mid if _gm(mid, t) else default_model_id(t)
 
 
-def model_settings(img, mid=None):
+def model_settings(img, mid=None, target=None):
     """The account's settings for model mid (default: their current model), over that model's defaults."""
     img = img or {}
-    m = get_model(mid or settings_model(img))
+    t = target or _target(img)
+    m = _gm(mid or settings_model(img, t), t)
     if not m:
         raise ImageError("No image model is installed.")
     src = img if _stored_model(img) == m["id"] else ((img.get("per_model") or {}).get(m["id"]) or {})
@@ -1030,12 +1167,15 @@ def model_settings(img, mid=None):
     out.update({k: v for k, v in src.items() if k in PER_MODEL})
     out.update({k: img[k] for k in ("sfw", "seed", "mix_lora_families") if k in img})
     out["model"] = m["id"]
+    if t != "local":
+        out["target"] = t
     return out
 
 
 def switch_model(img, mid):
     """Image settings with mid as the current model: the old model's values go to per_model, mid's come back."""
-    if not get_model(mid):
+    t = _target(img)
+    if not _gm(mid, t):
         raise ImageError(f"The model {mid!r} isn't installed.")
     img = dict(img or {})
     old = _stored_model(img)
@@ -1048,7 +1188,7 @@ def switch_model(img, mid):
     mine = per.pop(mid, {})
     for k in PER_MODEL:
         img.pop(k, None)
-    img.update(dict(get_model(mid)["defaults"], loras=[]))
+    img.update(dict(_gm(mid, t)["defaults"], loras=[]))
     img.update({k: v for k, v in mine.items() if k in PER_MODEL})
     img["model"], img["per_model"] = mid, per
     return img
@@ -1265,11 +1405,12 @@ def normalize(p, base=None, owner=None):
     "tl"). The main prompt may be empty when a character is on. The result's "regional" says whether the job
     renders with per-character regions (see regional_wanted / regional_ok)."""
     p = p or {}
-    mid = p.get("model") or settings_model(base)
-    m = get_model(mid)
+    target = (_ext.params_target(p, base) if _ext else None) or "local"
+    mid = p.get("model") or settings_model(base, target)
+    m = _gm(mid, target)
     if not m:
         raise ImageError(f"The image model {mid!r} isn't installed." if mid else "No image model is installed.")
-    b = model_settings(base, m["id"])
+    b = model_settings(base, m["id"], target)
     get = lambda k: p[k] if p.get(k) is not None else b[k]  # noqa: E731
     prompt = str(p.get("prompt") or "").strip()[:4000]
     characters = _characters(p.get("characters"))
@@ -1281,7 +1422,7 @@ def normalize(p, base=None, owner=None):
     if w * h > max_px:
         raise ImageError(f"{w}×{h} is too large for available memory; keep it at or under about "
                          f"{max_px / 1e6:.1f} megapixels.")
-    samplers, schedulers = sampler_options()
+    samplers, schedulers = sampler_options(target) if target != "local" else sampler_options()
     samplers = m.get("samplers") or samplers
     sampler = get("sampler") if get("sampler") in samplers else m["defaults"]["sampler"]
     if m["kind"] in DISTILLED_KINDS:
@@ -1315,7 +1456,7 @@ def normalize(p, base=None, owner=None):
             continue
         loras.append({"name": name, "weight": round(_num(l.get("weight", 1.0), -2.0, 2.0, 1.0), 2)})
     d = m["defaults"]
-    return {
+    out = {
         "model": m["id"],
         "prompt": prompt,
         "characters": characters,
@@ -1328,12 +1469,15 @@ def normalize(p, base=None, owner=None):
         "quality_tags": bool(get("quality_tags")) and public_model(m)["quality_tags"], "sfw": bool(get("sfw")),
         "loras": loras,
     }
+    if target != "local":
+        out["target"] = target
+    return out
 
 
-def compatible_loras(loras, model_id, owner, mix=False):
+def compatible_loras(loras, model_id, owner, mix=False, target=None):
     """The LoRAs from a settings list that exist for this account and fit the model (others are dropped;
     with mix, LoRAs trained for another family stay too)."""
-    m = get_model(model_id)
+    m = _gm(model_id, target)
     have = {l["name"]: l for l in list_loras(owner)}
     return [l for l in loras or [] if isinstance(l, dict) and l.get("name") in have and m
             and (mix or have[l["name"]]["family"] == m.get("loras"))]
@@ -1427,7 +1571,7 @@ def regional_wanted(p):
 def regional_ok(m):
     """Whether model m can render regions: ComfyUI has its files and its kind has a regional workflow. (Draw
     Things and the MLX engine have no masked conditioning, so those jobs use position words instead.)"""
-    return bool(m) and m.get("kind") in REGION_KINDS and _has_comfy_files(m)
+    return bool(m) and m.get("kind") in REGION_KINDS and (bool(m.get("ext")) or _has_comfy_files(m))
 
 
 def regional_cost(p):
@@ -1520,11 +1664,11 @@ def final_prompts(p):
 
 
 def _prompt_style(p):
-    return (get_model(p.get("model")) or {}).get("prompt", "tags")
+    return (_gm(p.get("model"), _job_target(p)) or {}).get("prompt", "tags")
 
 
 def _model_for(p):
-    m = get_model(p.get("model") or LEGACY_MODEL)
+    m = _gm(p.get("model") or LEGACY_MODEL, _job_target(p))
     if not m:
         raise ImageError(f"The image model {p.get('model')!r} isn't installed any more.")
     return m
@@ -1549,11 +1693,11 @@ def _decode(g, p, vae):
     return g
 
 
-def _attention_couple_available():
-    """Detect the optional PPM node on the running ComfyUI, not merely on disk."""
+def _attention_couple_available(client=None):
+    """Detect the optional PPM node on the running ComfyUI (client's, default the local one), not merely on disk."""
     try:
-        return "AttentionCouplePPM" in comfy("GET", "/object_info/AttentionCouplePPM", timeout=3)
-    except (OSError, ValueError, TypeError):
+        return "AttentionCouplePPM" in _call(client, "GET", "/object_info/AttentionCouplePPM", timeout=3)
+    except (OSError, ValueError, TypeError, ImageError):
         return False
 
 
@@ -1608,6 +1752,12 @@ def _regional_positive(g, p, m, clip_ref, encode="CLIPTextEncode", attention_mod
     return ref, attention_model
 
 
+def _has_vae(p, name):
+    if _job_target(p) != "local" and _ext:
+        return _ext.has_file(p, "vae", name)
+    return os.path.isfile(os.path.join(VAE_DIR, name))
+
+
 def _ckpt_workflow(p, m):
     """SDXL / SD 1.5: one checkpoint, KSampler."""
     pos, neg = final_prompts(p)
@@ -1620,7 +1770,7 @@ def _ckpt_workflow(p, m):
             "strength_model": l["weight"], "strength_clip": l["weight"]}}
         model, clip = [f"lora{i}", 0], [f"lora{i}", 1]
     vae = ["ckpt", 2]
-    if files.get("vae") and os.path.isfile(os.path.join(VAE_DIR, files["vae"])):
+    if files.get("vae") and _has_vae(p, files["vae"]):
         g["vae"] = {"class_type": "VAELoader", "inputs": {"vae_name": files["vae"]}}
         vae = ["vae", 0]
     if p.get("regional"):
@@ -1631,7 +1781,8 @@ def _ckpt_workflow(p, m):
     g["neg"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip, "text": neg}}
     positive = ["pos", 0]
     if p.get("regional"):
-        use_attention = _attention_couple_available()
+        use_attention = _attention_couple_available(_client_for(p)) if _job_target(p) != "local" \
+            else _attention_couple_available()
         positive, patched = _regional_positive(g, p, m, clip, attention_model=model if use_attention else None)
         if use_attention:
             model = patched
@@ -1710,7 +1861,7 @@ def _krea2_workflow(p, m):
 
 
 def a1111_parameters(p):
-    m = get_model(p.get("model")) or {"name": p.get("model") or "?", "version": "", "kind": "sdxl"}
+    m = _gm(p.get("model"), _job_target(p)) or {"name": p.get("model") or "?", "version": "", "kind": "sdxl"}
     pos, neg = final_prompts(p)
     lora_tags = "".join(f" <lora:{l['name'][:-12]}:{l['weight']}>" for l in p["loras"])
     sampler = {"euler_ancestral": "Euler a", "euler": "Euler", "er_sde": "ER-SDE", "dpmpp_2m": "DPM++ 2M", "dpmpp_sde": "DPM++ SDE",
@@ -1753,6 +1904,7 @@ class RenderJob:
             "phase": self.phase, "preview_n": self.preview_n, "position": pos, "error": self.error,
             "image": self.image, "prompt": p["prompt"], "characters": p.get("characters") or [], "regional": bool(p.get("regional")), "width": p["width"], "height": p["height"],
             "seed": p["seed"], "loras": p["loras"], "cost": SAMPLER_COST.get(p["sampler"], 1),
+            **(_ext.job_public(self) if _ext else {}),
         }
 
 
@@ -1847,10 +1999,12 @@ class Service:
     def avg_step_s(self, v):
         self.__dict__.setdefault("step_s", {})[LEGACY_MODEL] = v
 
-    def model_step_s(self, mid, dt=None):
+    def model_step_s(self, mid, dt=None, target=None):
         """Seconds per step at 1280² for model mid on the engine that renders it (Draw Things when it can, unless
         dt says otherwise); each engine keeps its own running estimate."""
-        m = get_model(mid) or {}
+        m = _gm(mid, target) or {}
+        if target not in (None, "local") and _ext:
+            return _ext.step_s(self, mid, m)
         if dt is None:
             dt = bool(dt_ckpt(m))
         if dt:
@@ -1860,11 +2014,12 @@ class Service:
     def job_step_s(self, p):
         """Estimated seconds per step for these params (size and sampler cost included)."""
         px = p["width"] * p["height"] / (1280 * 1280)
-        return (self.model_step_s(p.get("model"), use_drawthings(p)) * px * SAMPLER_COST.get(p["sampler"], 1)
+        t = _job_target(p)
+        return (self.model_step_s(p.get("model"), use_drawthings(p), *((t,) if t != "local" else ())) * px * SAMPLER_COST.get(p["sampler"], 1)
                 * regional_cost(p))   # regional: one sampler pass per condition
 
     def job_seconds(self, p, done_steps=0):
-        m = get_model(p.get("model")) or {}
+        m = _gm(p.get("model"), _job_target(p)) or {}
         over = m.get("dt_overhead_s", 6.0) if use_drawthings(p) else m.get("overhead_s", 2.5)
         return max(0, p["steps"] - done_steps) * self.job_step_s(p) + over
 
@@ -1937,7 +2092,8 @@ class Service:
             self.version += 1
             self.cond.notify_all()
         if pid:
-            _drop_prompt(pid)
+            client = _client_for(j.params)
+            _drop_prompt(pid, client) if client else _drop_prompt(pid)
         self._report()
 
     def clear(self, owner, finished=False):
@@ -2018,6 +2174,7 @@ class Service:
             mid = j.params.get("model")
             dt = use_drawthings(j.params)
             reg = bool(j.params.get("regional"))   # regional jobs always render on ComfyUI
+            ext_job = bool(_ext and _ext.owns(j.params))   # rendered elsewhere: no local GPU lease
             eng = "drawthings" if dt else "comfy" if reg else ((get_model(mid) or {}).get("engine") or "comfy")
             peak = model_peak_gb(mid, dt=dt, regional=reg)
             try:
@@ -2025,7 +2182,10 @@ class Service:
                 cur_lease = self.__dict__.get("_gpu_lease")
                 cur_peak = self.__dict__.get("_gpu_peak", 0.0)
                 cur_eng = self.__dict__.get("_gpu_engine")
-                if cur_lease is None or peak > cur_peak or (cur_eng and cur_eng != eng):
+                if ext_job:
+                    if cur_lease is not None:
+                        self._release_gpu_lease(eng)
+                elif cur_lease is None or peak > cur_peak or (cur_eng and cur_eng != eng):
                     if cur_lease is not None:
                         self._release_gpu_lease(eng)
                     with self.cond:
@@ -2078,16 +2238,22 @@ class Service:
                 if rel_res and rel_res.get("llm_waiting") and self._has_queued():
                     time.sleep(0.05)
 
-    def _learn_step(self, j, mid, t_steps, dt=False):
+    def _learn_step(self, j, mid, t_steps, dt=False, target=None):
         if len(t_steps) > 2:   # the first step includes warm-up; time the ones after it
             per = (t_steps[-1] - t_steps[0]) / (len(t_steps) - 1)
             px = j.params["width"] * j.params["height"] / (1280 * 1280)
             cost = SAMPLER_COST.get(j.params["sampler"], 1)
             key = mid + "@drawthings" if dt else mid
             cost *= regional_cost(j.params)
+            if target:
+                key = f"{mid}@{target}"
+                self.step_s[key] = 0.7 * self.model_step_s(mid, False, target) + 0.3 * per / max(px, 0.1) / cost
+                return
             self.step_s[key] = 0.7 * self.model_step_s(mid, dt) + 0.3 * per / max(px, 0.1) / cost
 
     def _render(self, j):
+        if _ext and _ext.render(self, j):   # the extension rendered it (or failed it) on its own engine
+            return
         mid = j.params.get("model")
         if self.loaded_model and self.loaded_model != mid:
             # another model is in memory: free it first, or both stay resident and the Mac swaps
@@ -2108,21 +2274,25 @@ class Service:
             return self._render_mlx(j, mid)
         return self._render_comfy(j, mid)
 
-    def _render_comfy(self, j, mid):
+    def _render_comfy(self, j, mid, client=None):
+        """Renders j on ComfyUI: this computer's (client None) or the given client's."""
+        local = client is None or client is LOCAL
         cid = uuid.uuid4().hex
         try:
-            ws = websocket.create_connection(CFG["comfy"].replace("http", "ws", 1) + f"/ws?clientId={cid}", timeout=20)
+            ws = (LOCAL if local else client).ws_connect(cid)
+        except ImageError:
+            raise
         except Exception:
             raise ImageError("The image engine isn't running. It restarts by itself; try again in a minute.")
         try:
             try:
-                r = comfy("POST", "/prompt", {"prompt": workflow(j.params, j.id), "client_id": cid,
-                                              "extra_data": {"preview_method": "taesd"}}, timeout=20)
+                r = _call(client, "POST", "/prompt", {"prompt": workflow(j.params, j.id), "client_id": cid,
+                                                      "extra_data": {"preview_method": "taesd"}}, timeout=20)
             except urllib.error.HTTPError as e:
                 raise ImageError(_rejected(e))
             j.prompt_id = r["prompt_id"]
             if j.cancelled:
-                _drop_prompt(j.prompt_id)
+                _drop_prompt(j.prompt_id, *([] if local else [client]))
             j.phase = "waiting_engine"
             self._changed()
             t_steps = []
@@ -2133,7 +2303,7 @@ class Service:
                     # ComfyUI emits no event when /queue deletes a waiting prompt. A running
                     # prompt, however, must finish interrupting before the GPU lease is released.
                     try:
-                        queue = comfy("GET", "/queue", timeout=5)
+                        queue = _call(client, "GET", "/queue", timeout=5)
                         entries = queue["queue_running"] + queue["queue_pending"]
                         if not any(len(entry) > 1 and entry[1] == j.prompt_id for entry in entries):
                             return
@@ -2163,7 +2333,8 @@ class Service:
                 if t == "progress" and d.get("node") == "sampler":
                     j.step, j.phase = d.get("value", 0), "sampling"
                     t_steps.append(time.time())
-                    self.loaded, self.loaded_model = True, mid
+                    if local:
+                        self.loaded, self.loaded_model = True, mid
                     self._changed()
                 elif t == "executing" and d.get("node") == "decode":
                     j.phase = "decoding"
@@ -2175,10 +2346,10 @@ class Service:
                     return
                 elif t == "executing" and d.get("node") is None:
                     break  # ComfyUI sends this after it has stored the result in /history
-            self._learn_step(j, mid, t_steps)
+            self._learn_step(j, mid, t_steps, **({} if local else {"target": _job_target(j.params)}))
         except BaseException:
             if j.prompt_id:
-                _drop_prompt(j.prompt_id)  # don't leave it rendering in ComfyUI and delaying the next image
+                _drop_prompt(j.prompt_id, *([] if local else [client]))  # don't leave it rendering in ComfyUI and delaying the next image
             raise
         finally:
             ws.close()
@@ -2188,14 +2359,14 @@ class Service:
         self._changed()
         imgs = []
         for _ in range(20):  # the result normally is in /history already; allow a moment if not
-            hist = comfy("GET", f"/history/{j.prompt_id}", timeout=20).get(j.prompt_id) or {}
+            hist = _call(client, "GET", f"/history/{j.prompt_id}", timeout=20).get(j.prompt_id) or {}
             imgs = ((hist.get("outputs") or {}).get("out") or {}).get("images") or []
             if imgs or (hist.get("status") or {}).get("completed") is False:
                 break
             time.sleep(0.25)
         if not imgs:
             raise ImageError("The engine finished without an image.")
-        data = _fetch_output(imgs[0])
+        data = _fetch_output(imgs[0], *([] if local else [client]))
         j.image = save_image(j, data)
 
     def _render_dt(self, j, mid):
@@ -2411,11 +2582,15 @@ class Service:
                 free_engine(self.loaded_model)
                 self.loaded, self.loaded_model = False, None
                 self._changed()
+            if _ext:
+                _ext.idle(self, idle)
 
-    def warm(self, model_id=None):
+    def warm(self, model_id=None, target=None):
         """Load a model ahead of the first image (Image mode opened). Cheap if it's already loaded; skipped while
         anything is queued or rendering, so it never pushes out the model someone is waiting on."""
         self.last_activity = time.time()
+        if target not in (None, "local"):   # another engine loads per job
+            return False
         warm_cfg = CFG.get("warm")
         if warm_cfg is False:
             return False
@@ -2464,8 +2639,8 @@ def _mlx_target(mid):
 MLX_JOB = "mlx"   # prompt_id of a job on the MLX engine (it runs one job at a time; /cancel stops it)
 
 
-def _drop_prompt(pid):
-    """Stop a prompt in ComfyUI whether it is running or still waiting in ComfyUI's own queue."""
+def _drop_prompt(pid, client=None):
+    """Stop a prompt in ComfyUI (client's, default the local one) whether it is running or still waiting in its queue."""
     if pid == DT_JOB:
         _dt_stop()
         return
@@ -2477,7 +2652,7 @@ def _drop_prompt(pid):
         return
     for path, body in (("/queue", {"delete": [pid]}), ("/interrupt", {"prompt_id": pid})):
         try:
-            comfy("POST", path, body, timeout=5)
+            _call(client, "POST", path, body, timeout=5)
         except Exception:
             pass
 
@@ -2513,11 +2688,11 @@ def _engine_error(d):
     return f"Image engine error: {msg.strip()[:300]}"
 
 
-def _fetch_output(info):
-    """Read the engine's temp image straight from disk (and remove it), or over HTTP as a fallback."""
+def _fetch_output(info, client=None):
+    """Read the engine's temp image straight from disk (and remove it; this computer's engine only), or over HTTP."""
     sub = info.get("subfolder") or ""
     path = os.path.normpath(os.path.join(COMFY_TEMP, sub, info["filename"]))
-    if info.get("type") == "temp" and path.startswith(COMFY_TEMP + os.sep) and os.path.isfile(path):
+    if (client is None or client is LOCAL) and info.get("type") == "temp" and path.startswith(COMFY_TEMP + os.sep) and os.path.isfile(path):
         with open(path, "rb") as f:
             data = f.read()
         try:
@@ -2526,7 +2701,7 @@ def _fetch_output(info):
             pass
         return data
     q = urllib.parse.urlencode({"filename": info["filename"], "subfolder": sub, "type": info.get("type", "temp")})
-    return comfy("GET", "/view?" + q, timeout=30, raw=True)
+    return _call(client, "GET", "/view?" + q, timeout=30, raw=True)
 
 
 # ---------------------------------------------------------------- gallery
@@ -2544,9 +2719,10 @@ def save_image(j, png_bytes):
     meta = {"id": img_id, "created": time.time(), "source": j.source, "job": j.id,
             "duration": round(time.time() - (j.started or time.time()), 1),
             "checkpoint": _checkpoint_file(j.params),
-            "engine": getattr(j, "engine", None) or (get_model(j.params.get("model")) or {}).get("engine", "comfy"),
-            "model_name": model_label(get_model(j.params.get("model"))
+            "engine": getattr(j, "engine", None) or (_gm(j.params.get("model"), _job_target(j.params)) or {}).get("engine", "comfy"),
+            "model_name": model_label(_gm(j.params.get("model"), _job_target(j.params))
                                                                                   or {"name": "?", "version": ""}),
+            **(_ext.meta(j) if _ext else {}),
             **j.params}
     with open(os.path.join(d, img_id + ".json"), "w") as f:
         json.dump(meta, f)
@@ -2554,7 +2730,7 @@ def save_image(j, png_bytes):
 
 
 def _checkpoint_file(p):
-    f = (get_model(p.get("model")) or {}).get("files") or {}
+    f = (_gm(p.get("model"), _job_target(p)) or {}).get("files") or {}
     return f.get("checkpoint") or f.get("unet") or ""
 
 
@@ -2956,7 +3132,9 @@ _GEN_DESC_NATURAL = (
 
 
 def _model_for_settings(settings):
-    return get_model(settings_model((settings or {}).get("image"))) or get_model(LEGACY_MODEL) or {}
+    img = (settings or {}).get("image")
+    t = _target(img)
+    return _gm(settings_model(img, t), t) or _gm(LEGACY_MODEL, t) or get_model(LEGACY_MODEL) or {}
 
 
 def _secs(s):
@@ -3033,7 +3211,7 @@ def _build_tools(owner, settings=None):
 def tools_for(web, owner=None, settings=None):
     """The chat model's image tools for the account's current model; generate_image lists its LoRAs for that model.
     Empty while no image model is installed (they describe the model, and there's nothing to render with)."""
-    if not models():
+    if not models(_target((settings or {}).get("image"))):
         return []
     base, web_tools = _build_tools(owner or "local", settings)
     return base + (web_tools if web else [])
@@ -3212,9 +3390,9 @@ def with_trigger_words(prompt, items, owner):
 
 def _tool_generate(acct, args, settings, unfiltered, emit, should_stop, links=None, web=True):
     base = model_settings(settings.get("image"))
-    m = get_model(base["model"])
+    m = _gm(base["model"], base.get("target"))
     mix = bool(base.get("mix_lora_families"))
-    base["loras"] = compatible_loras(base.get("loras"), m["id"], acct, mix)  # saved settings may name a removed LoRA
+    base["loras"] = compatible_loras(base.get("loras"), m["id"], acct, mix, base.get("target"))  # saved settings may name a removed LoRA
     w, h = sized(m, base["width"], base["height"], args.get("orientation"))
     wanted = args.get("loras") if isinstance(args.get("loras"), list) else base["loras"]
     wrap = (lambda pr: emit({"progress": dict(pr, w=w, h=h)})) if emit else None
@@ -3270,23 +3448,28 @@ def _send_file(h, path, ctype, cache="private, max-age=31536000, immutable", dow
     h._send(200, data, ctype, extra)
 
 
-def _config(settings, owner):
-    samplers, schedulers = sampler_options()
+def _config(settings, owner, is_admin=False):
     img = settings.get("image") or {}
-    mid = settings_model(img)
+    target = _target(img)
+    samplers, schedulers = sampler_options(target) if target != "local" else sampler_options()
+    mid = settings_model(img, target)
     if not mid:
         raise ImageError("No image model is installed.")
-    m = get_model(mid)
-    cur = model_settings(img, mid)
-    cur["loras"] = compatible_loras(cur["loras"], mid, owner, bool(img.get("mix_lora_families")))
+    m = _gm(mid, target)
+    cur = model_settings(img, mid, target)
+    cur["loras"] = compatible_loras(cur["loras"], mid, owner, bool(img.get("mix_lora_families")), target)
     pub = public_model(m, SERVICE.model_step_s(mid))
-    return {"defaults": pub["defaults"], "settings": dict(img, **cur), "model": pub,
-            "models": [public_model(x, SERVICE.model_step_s(k)) for k, x in models().items()],
-            "samplers": samplers, "schedulers": schedulers, "sizes": m["sizes"],
-            "checkpoint": model_label(m), "quality_tags": QUALITY_TAGS,
-            "online": model_online(m), "loras": list_loras(owner), "free_gb": round(free_gb(), 1),
-            "civitai_key": bool(_civitai_key()), "max_pixels": pub["max_pixels"], "sampler_cost": SAMPLER_COST,
-            "lora_families": {k: v["label"] for k, v in LORA_FAMILIES.items()}}
+    loras = list_loras(owner)
+    out = {"defaults": pub["defaults"], "settings": dict(img, **cur), "model": pub,
+           "models": [public_model(x, SERVICE.model_step_s(k)) for k, x in models(target).items()],
+           "samplers": samplers, "schedulers": schedulers, "sizes": m["sizes"],
+           "checkpoint": model_label(m), "quality_tags": QUALITY_TAGS,
+           "online": model_online(m), "loras": loras, "free_gb": round(free_gb(), 1),
+           "civitai_key": bool(_civitai_key()), "max_pixels": pub["max_pixels"], "sampler_cost": SAMPLER_COST,
+           "lora_families": {k: v["label"] for k, v in LORA_FAMILIES.items()}}
+    if _ext:
+        _ext.config(out, img, target, is_admin)
+    return out
 
 
 def _stream(h, owner):
@@ -3314,7 +3497,7 @@ def _stream(h, owner):
         h.close_connection = True
 
 
-def handle(h, method, path, query, owner, get_settings, read_json):
+def handle(h, method, path, query, owner, get_settings, read_json, is_admin=False):
     """Routes /api/image/*. Returns True if it handled the request.
     Snippets: GET snippets, POST snippets (create, 201), POST snippets/<id> (update), DELETE snippets/<id>.
     h: the request handler (has _json/_send); read_json(): parsed body or None (already answered)."""
@@ -3324,7 +3507,7 @@ def handle(h, method, path, query, owner, get_settings, read_json):
     try:
         if method == "GET":
             if sub == "config":
-                h._json(200, _config(get_settings(), owner))
+                h._json(200, _config(get_settings(), owner, is_admin))
             elif sub == "stream":
                 _stream(h, owner)
             elif sub == "gallery":
@@ -3366,9 +3549,15 @@ def handle(h, method, path, query, owner, get_settings, read_json):
                 fam = (query.get("family") or [""])[0] or None
                 h._json(200, {"items": civitai_search((query.get("q") or [""])[0], nsfw=nsfw, limit=24, family=fam)})
             elif sub == "models":
-                h._json(200, {"models": [public_model(x, SERVICE.model_step_s(k)) for k, x in models().items()],
-                              "current": settings_model(get_settings().get("image")),
-                              "loaded": SERVICE.loaded_model})
+                img = get_settings().get("image")
+                t = _target(img)
+                out = {"models": [public_model(x, SERVICE.model_step_s(k)) for k, x in models(t).items()],
+                       "current": settings_model(img, t), "loaded": SERVICE.loaded_model}
+                if _ext:
+                    _ext.config(out, img, t, is_admin)
+                h._json(200, out)
+            elif _ext and _ext.handle(h, method, sub, query, owner, get_settings, read_json, is_admin):
+                pass
             else:
                 h._json(404, {"error": "Not found."})
             return True
@@ -3391,7 +3580,9 @@ def handle(h, method, path, query, owner, get_settings, read_json):
             elif sub == "warm":
                 body = read_json() or {}
                 mid = body.get("model") if isinstance(body, dict) else None
-                h._json(200, {"warming": SERVICE.warm(mid or settings_model(get_settings().get("image")))})
+                img = get_settings().get("image")
+                t = _target(img)
+                h._json(200, {"warming": SERVICE.warm(mid or settings_model(img, t), *((t,) if t != "local" else ()))})
             elif sub == "civitai-key":
                 body = read_json()
                 if body is None:
@@ -3413,6 +3604,8 @@ def handle(h, method, path, query, owner, get_settings, read_json):
                     return True
                 dl = start_lora_download(owner, body.get("source"), force=bool(body.get("force")))
                 h._json(201, {k: v for k, v in dl.items() if k != "owner"})
+            elif _ext and _ext.handle(h, method, sub, query, owner, get_settings, read_json, is_admin):
+                pass
             else:
                 h._json(404, {"error": "Not found."})
             return True
@@ -3438,6 +3631,8 @@ def handle(h, method, path, query, owner, get_settings, read_json):
                         SERVICE.downloads.items.pop(m.group(1), None)
                     SERVICE._changed()
                 h._json(200, {"ok": True})
+            elif _ext and _ext.handle(h, method, sub, query, owner, get_settings, read_json, is_admin):
+                pass
             else:
                 h._json(404, {"error": "Not found."})
             return True
@@ -3449,4 +3644,14 @@ def handle(h, method, path, query, owner, get_settings, read_json):
 
 ON_SUBMIT = None   # server.py: records queued images for the admin dashboard
 ON_CHANGE = None   # server.py: (owner, jobs) after the queue changes, for activity marks
+_ext = None
 SERVICE = Service()
+
+# Optional local engine extension (not distributed): another ComfyUI to render on, with its own settings, models and
+# routes. Everything below the hooks is guarded by `if _ext`; without the module nothing changes.
+try:
+    from shiel.image import remote_local as _ext
+except ImportError as _e:
+    if _e.name != "shiel.image.remote_local":
+        raise
+    _ext = None

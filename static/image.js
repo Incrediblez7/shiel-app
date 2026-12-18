@@ -34,7 +34,7 @@
     }
     let data = null;
     try { data = await r.json(); } catch {}
-    if (!r.ok) throw new Error(data?.error || `The server returned ${r.status}.`);
+    if (!r.ok) throw Object.assign(new Error(data?.error || `The server returned ${r.status}.`), { status: r.status, data });
     return data;
   }
   const fmtSecs = (s) => s < 60 ? `${Math.max(1, Math.round(s))} s` : `${Math.floor(s / 60)} min ${String(Math.round(s % 60)).padStart(2, "0")} s`;
@@ -89,6 +89,7 @@
     // cfg.settings: the server's view of the current model's values (over its defaults)
     s = Object.assign({ prompt: "", count: 1, fixedSeed: false, characters: [], charLayout: "auto" }, cfg.defaults, local, fromServer || {}, cfg.settings || {});
     if (!cfg.models?.some((m) => m.id === s.model)) s.model = cfg.model.id;
+    hook("configLoaded", cfg, s);
     cleanLoras();
     s.characters = cleanChars(s.characters);
     s.charLayout = s.charLayout === "custom" ? "custom" : "auto";
@@ -174,6 +175,44 @@
     setTimeout(() => checkEngine(), 900);   // after the settings have synced
     if (rebuild) { buildCreate(); if (tab === "loras") renderLoras(); }
   }
+  // ---- extensions: a file listed in cfg.extensions (sent by the server only when it exists) is loaded once and
+  // may add to the Create panel through window.ImageMode. Without one nothing below does anything.
+  const hooks = {};   // settingsTop() -> node(s) above the settings groups; loraNote(lora) -> node | null; configLoaded(cfg, s)
+  const hook = (name, ...a) => { try { return hooks[name]?.(...a); } catch (e) { console.error(e); } };
+  // a fresh /api/image/config: keep the current model if the new config has it, else take that config's default
+  async function reloadConfig() {
+    const d = await api("GET", "/api/image/config");
+    const prev = s.model;
+    cfg = d;
+    if (!cfg.models?.some((m) => m.id === prev)) {
+      const m = cfg.models.find((x) => x.id === cfg.model.id) || cfg.model;
+      const per = Object.assign({}, s.per_model || {});
+      if (prev) per[prev] = pick(s, PER_MODEL);
+      const mine = per[m.id] || {};
+      delete per[m.id];
+      Object.assign(s, pick(m.defaults || {}, PER_MODEL), { loras: [] }, pick(mine, PER_MODEL), { model: m.id, per_model: per });
+    }
+    hook("configLoaded", cfg, s);
+    cleanLoras();
+    save();
+    buildCreate();
+    if (tab === "loras") renderLoras();
+  }
+  function loadExtensions(list) {
+    return Promise.all((Array.isArray(list) ? list : []).filter((f) => /^[\w.-]+\.(js|css)$/.test(f)).map((f) => new Promise((done) => {
+      const css = f.endsWith(".css");
+      const n = document.createElement(css ? "link" : "script");
+      if (css) { n.rel = "stylesheet"; n.href = f; } else n.src = f;
+      n.onload = n.onerror = () => done();
+      document.head.append(n);
+    })));
+  }
+  window.ImageMode = {
+    h, api, toast, ICON, hooks, SYNC_KEYS, PER_MODEL, pick, save, reloadConfig,
+    get cfg() { return cfg; }, get s() { return s; },
+    rebuild() { buildCreate(); if (tab === "loras") renderLoras(); },
+  };
+
   let saveT = null;
   function save() {
     const out = {};
@@ -323,6 +362,7 @@
         h("button", { type: "button", class: "btn-ground", onclick: () => start() }, "Try again")));
       return;
     }
+    await loadExtensions(cfg.extensions);
     loadSettings();
     buildCreate();
     ensureStream();
@@ -528,7 +568,7 @@
     // the controls tile: prompt first, settings under it, Generate pinned to its foot
     const controls = h("section", { class: "img-controls", "aria-label": "Prompt and settings" },
       h("div", { class: "ctl-body" },
-        characters, model, settings, loras),
+        hook("settingsTop"), characters, model, settings, loras),
       h("div", { class: "ctl-foot" },
         h("div", { class: "gen-row" }, h("span", { class: "count-wrap" }, countBtn), genBtn),
         eta));
@@ -947,6 +987,7 @@
       const trig = (info.trigger_words || []).slice(0, 4).map((t) => h("button", { type: "button", class: "chip trig",
         "aria-label": `Add “${t}” to the prompt`, onclick: () => addToPrompt(t) }, h("span", { class: "trig-plus", "aria-hidden": "true", html: ICON.plus }), t));
       ctl.loraList.append(strips ? loraStrip(l, info, trig, remove) : loraRow(l, info, trig, remove));
+      const note = hook("loraNote", info); if (note) ctl.loraList.append(note);
     }
     if (strips && s.loras.length && !scrubbedOnce())
       ctl.loraList.append(h("p", { class: "lora-hint", text: "Drag sideways to set the weight · tap for more" }));
@@ -1615,7 +1656,8 @@
           h("p", { class: "li-meta", text: [l.base_model, fmtSize(l.size)].filter(Boolean).join(" · ") }),
           l.trigger_words.length
             ? h("p", { class: "li-trigs" }, l.trigger_words.slice(0, 5).map((t) => h("span", { class: "tag", text: t })))
-            : h("p", { class: "li-meta", text: "No trigger words listed" })),
+            : h("p", { class: "li-meta", text: "No trigger words listed" }),
+          hook("loraNote", l)),
         h("div", { class: "li-actions" },
           fits ? h("button", { type: "button", class: "btn small", disabled: inUse || null, onclick: () => {
             s.loras.push({ name: l.name, weight: l.weight ?? 1 }); save(); renderActiveLoras(); go("create"); toast(`Now using ${l.title}.`);

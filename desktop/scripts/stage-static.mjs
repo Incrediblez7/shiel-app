@@ -6,7 +6,7 @@
 //   - legacy font formats (.ttf/.otf/.woff/.eot) when a .woff2 with the same
 //     basename sits next to them (WKWebView, WebView2 and WebKitGTK all load
 //     woff2, and every @font-face rule in the repo lists woff2 first)
-//   - source maps, OS junk (.DS_Store, Thumbs.db)
+//   - local-only files (*.local.*), source maps, OS junk (.DS_Store, Thumbs.db)
 // Licenses/READMEs are kept.
 //
 // The sync is incremental: unchanged files keep their mtime so tauri-build's
@@ -39,6 +39,8 @@ function excluded(rel, srcSet) {
   const base = path.basename(rel);
   const ext = path.extname(rel).toLowerCase();
   if (JUNK.has(base)) return "junk";
+  // local-only files (*.local.*) are personal and never bundled
+  if (/\.local\.[^.]+$/.test(base)) return "local-only";
   if (ext === ".map") return "sourcemap";
   if (LEGACY_FONT.has(ext)) {
     const woff2 = rel.slice(0, -ext.length) + ".woff2";
