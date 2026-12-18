@@ -40,8 +40,10 @@ RULES = (
     "tool result in this conversation shows those words; otherwise describe the idea in your own words. "
     "Give figures with their units and what they assume (sizes, distances, conditions), and work out "
     "arithmetic step by step instead of recalling a result. Keep numbers, units and names in your answer "
-    "the same as in your thinking. Before you conclude, answer the strongest objection you thought of, "
-    "and don't end on a conclusion that contradicts something you said earlier. When you aren't sure of "
+    "the same as in your thinking. If your thinking raised a serious objection to your answer, don't drop "
+    "it: deal with it in the part of the answer it bears on, in ordinary sentences, never in a separate "
+    "section, heading or closing note about objections; if it raised none, don't mention objections. "
+    "Don't end on a conclusion that contradicts something you said earlier. When you aren't sure of "
     "a fact, say so instead of stating it firmly.")
 
 REVIEW = """[An automatic request from the app, not from the user.] Don't answer the user again and don't rewrite your answer. Review the answer you just wrote for these problems only:
