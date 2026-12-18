@@ -1388,6 +1388,33 @@ LLAMA_MARKER = ".shiel-llama-complete"
 PORT_AWARE_KINDS = frozenset({"tailscale_serve", "write_config", "install_services", "health_check",
                               "code_install", "claude_install", "claude_setup"})
 
+DRAWTHINGS_POLL_S = 1.0   # how often a "Download <image model>" step looks at the Draw Things models folder
+
+
+def drawthings_models_dir(home):
+    """The folder draw-things-cli downloads into when it isn't given --models-dir: DRAWTHINGS_MODELS_DIR, else
+    Draw Things' own (setup offers Draw Things on macOS only)."""
+    env = os.environ.get("DRAWTHINGS_MODELS_DIR")
+    if env:
+        return os.path.expanduser(env)
+    return os.path.join(home, "Library", "Containers", "com.liuliu.draw-things", "Data", "Documents", "Models")
+
+
+def _folder_bytes(path):
+    """Bytes in the files directly inside `path`; 0 before it exists."""
+    total = 0
+    try:
+        entries = list(os.scandir(path))
+    except FileNotFoundError:
+        return 0
+    for e in entries:
+        try:
+            if e.is_file(follow_symlinks=False):
+                total += e.stat(follow_symlinks=False).st_size
+        except FileNotFoundError:   # a .partial renamed to its final name between scandir and stat
+            continue
+    return total
+
 
 class InstallJob:
     """Executes a `setup_plan.build_plan()` action list in a background thread with SSE updates."""
@@ -2295,7 +2322,32 @@ class InstallJob:
 
     def _do_drawthings_model(self, idx, p):
         cli = self.state_ctx.get("drawthings_cli") or shutil.which("draw-things-cli") or os.path.join(self.paths["local_bin"], "draw-things-cli")
-        res = self.run_cmd([cli, "models", "ensure", "--model", p["dt_model"]], capture_output=True, text=True, check=False)
+        # `models ensure` reports no progress, so watch its models folder grow against the step's size (catalog
+        # `dl`: decimal GB, the model and its dependencies). Files already there don't count; the step is only
+        # finished once the CLI exits.
+        folder = drawthings_models_dir(self.paths["home"])
+        with self.lock:
+            total = self.items[idx]["gb"] * 1e9
+        start = _folder_bytes(folder)
+        stop = threading.Event()
+
+        def watch():
+            last = None
+            while not stop.wait(DRAWTHINGS_POLL_S):
+                frac = round(min(0.95, max(0.0, (_folder_bytes(folder) - start) / total)), 3)
+                if frac != last:
+                    self._update_item(idx, p=frac)
+                    last = frac
+
+        watcher = threading.Thread(target=watch, daemon=True, name="shiel-dt-progress") if total > 0 else None
+        if watcher:
+            watcher.start()
+        try:
+            res = self.run_cmd([cli, "models", "ensure", "--model", p["dt_model"]], capture_output=True, text=True, check=False)
+        finally:
+            stop.set()
+            if watcher:
+                watcher.join()
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout or "draw-things-cli failed").strip()[:300])
 
